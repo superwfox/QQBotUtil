@@ -2,7 +2,7 @@
 
 QQBotUtil 在一台 Mac 上连接一个 QQ 官方机器人。它向 QQ 发起出站 WSS 连接，在本机监听 **`ws://127.0.0.1:3001/`**。插件作为 WebSocket 客户端连接，收取消息、发送回复、查询或绑定用户。插件只需要本机令牌，不需要 QQ AppSecret。
 
-**交接版本**　本文对应含 [IdentityIndex.swift](Sources/IdentityIndex.swift) 的源码。若检出版本没有这个文件，请先核对交付版本。早期版本不返回 `user_id`，协议没有版本协商。
+**交接版本**　本文对应含 [IdentityChallenge.swift](Sources/IdentityChallenge.swift) 的源码。若检出版本没有这个文件，请先核对交付版本。早期版本可能为未绑定用户返回数字 `user_id` 或省略该字段，协议没有版本协商。
 
 | 你的任务 | 从这里开始 |
 | --- | --- |
@@ -98,12 +98,13 @@ ws.onmessage = ({ data }) => {
     return
   }
 
-  if (!ready || m.binding_error || !Number.isSafeInteger(m.user_id)) return
+  if (!ready || m.binding_error) return
   const d = m.data
   if (d?.content !== "ping" || !d.id) return
   let target
   if (m.event === "C2C_MESSAGE_CREATE") {
-    target = { scene: "private", user_id: m.user_id }
+    if (!m.user_openid) return
+    target = { scene: "private", user_openid: m.user_openid }
   } else if (["GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"].includes(m.event)
              && d.group_openid) {
     target = { scene: "group", group_openid: d.group_openid }
@@ -127,7 +128,7 @@ ws.onclose = ({ code }) => {
 
 | 方向 | 判别字段 | 处理方式 |
 | --- | --- | --- |
-| 插件 → 服务端 | `action` | `auth`、`status`、`send`、`lookup`、`bind`、`unbind` |
+| 插件 → 服务端 | `action` | `auth`、`status`、`send`、`lookup`、`bind`、`unbind`、`askForIdentity` |
 | 服务端 → 请求方 | `ok` | 请求带 `id` 时原样回显。成功按操作返回 `online` 或 `data`，失败返回 `error` 字符串 |
 | 服务端 → 所有已鉴权插件 | `event` | QQ 异步事件，无需另发订阅请求，不用回 ACK |
 
@@ -165,21 +166,21 @@ QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data
 
 | 事件 | 消息来源 | 回复目标 |
 | --- | --- | --- |
-| `C2C_MESSAGE_CREATE` | 私聊 | `scene=private` 和顶层 `user_id` |
+| `C2C_MESSAGE_CREATE` | 私聊 | `scene=private` 和顶层 `user_openid`，绑定后也可用 `user_id` |
 | `GROUP_MESSAGE_CREATE` | 群全量，普通消息也可到达 | `scene=group` 和 `data.group_openid` |
 | `GROUP_AT_MESSAGE_CREATE` | 群内 @ 机器人 | 与群全量相同，注意检查实际的 `content` |
 
-下面三条事件中，前两条通过 X 关联到同一个用户。第三条只识别到群内身份，顶层没有 `user_openid`。
+以下三条事件按首次接收顺序排列。第一条没有群关联，第二条匹配到相同的 X 后完成关联，之后 U 的私聊也会返回 10001。第三条只识别到群内身份。
 
 ```jsonl
-{"event":"C2C_MESSAGE_CREATE","user_id":10001,"user_openid":"U","data":{"id":"MSG1","author":{"user_openid":"U","union_openid":"X"},"content":"ping"}}
+{"event":"C2C_MESSAGE_CREATE","user_id":null,"user_openid":"U","data":{"id":"MSG1","author":{"user_openid":"U","union_openid":"X"},"content":"ping"}}
 {"event":"GROUP_MESSAGE_CREATE","user_id":10001,"user_openid":"U","data":{"id":"MSG2","group_openid":"G","author":{"member_openid":"M","union_openid":"X"},"content":"查服"}}
-{"event":"GROUP_AT_MESSAGE_CREATE","user_id":10003,"data":{"id":"MSG3","group_openid":"G","author":{"member_openid":"N"},"content":"ping"}}
+{"event":"GROUP_AT_MESSAGE_CREATE","user_id":null,"data":{"id":"MSG3","group_openid":"G","author":{"member_openid":"N"},"content":"ping"}}
 ```
 
 | 字段 | 类型和用途 |
 | --- | --- |
-| `user_id` | 本机分配的整数，业务识别发送者使用。与真实 QQ 号无关，可能因合并而变化 |
+| `user_id` | 未绑定时为 JSON null，关联后为本机分配的整数。与真实 QQ 号无关，可能因合并而变化 |
 | `user_openid` | 可选字符串。已知的私聊目标，群成员未关联时省略 |
 | `data.id` | QQ 消息 ID，按字符串原样保留，回复时传入 `msg_id` |
 | `data.group_openid` | 群会话标识。群路由必须使用这个值 |
@@ -199,8 +200,8 @@ QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data
 | 目标 | 字段 |
 | --- | --- |
 | 群聊 | `"scene":"group","group_openid":"G"` |
-| 私聊，推荐 | `"scene":"private","user_id":10001`，需要已知私聊身份 |
-| 私聊，直接指定 | `"scene":"private","user_openid":"U"` |
+| 已绑定私聊 | `"scene":"private","user_id":10001`，需要已知私聊身份 |
+| 私聊，含未绑定用户 | `"scene":"private","user_openid":"U"` |
 | 通过群成员发私聊 | `"scene":"private","group_openid":"G","member_openid":"M"`，需要已关联 |
 
 私聊三种写法只选一种。群消息的 ID 不能用于给群成员发私聊。服务端只负责组装请求，无法预先保证 QQ 一定接受目标或内容。
@@ -284,17 +285,60 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 <a id="identity"></a>
 ## 7. 身份与绑定
 
+### 用户自助绑定和 askForIdentity
+
+**所有原始消息都广播**，包含私聊的“绑定”和群里的“绑定 六位码”。未建立群成员与私聊之间的有效关联时，事件顶层和查询结果均给出 `"user_id":null`。插件不能把所有 null 当作一个用户，也不要用昵称推断身份。普通群功能仍可按原会话回复。已由相同 `union_openid` 自动关联的成员直接获得数字 ID。
+
+#### 插件什么时候提醒
+
+例如插件只对“我的积分”要求身份。收到下列群事件后，先检查指令，再检查 `user_id`。
+
+```json
+{"event":"GROUP_MESSAGE_CREATE","user_id":null,"data":{"id":"MSG50","group_openid":"G","author":{"member_openid":"N"},"content":"我的积分"}}
+```
+
+在第 2 节客户端的 `if (d?.content !== "ping" ...` 之前插入以下分支。
+
+```js
+if (["GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"].includes(m.event)
+    && d?.content === "我的积分" && d.id && d.group_openid) {
+  if (m.user_id === null) {
+    request("askForIdentity", { group_openid: d.group_openid, msg_id: d.id })
+  } else if (Number.isSafeInteger(m.user_id)) {
+    // 这里按 m.user_id 查询插件自己的积分数据并回复
+  }
+}
+```
+
+对应的 WS 请求如下。只有插件主动发这个 action，服务端才会对普通群消息发出绑定提醒。不要把它作为 send 的标记，也不要对所有 null 用户无条件调用。
+
+```json
+{"id":50,"action":"askForIdentity","group_openid":"G","msg_id":"MSG50"}
+```
+
+- 必须是近期收到的未绑定群消息，用群和原消息 ID 定位真实发言者。最多记住最近 4096 条候选消息，120 秒过期，重启清空。已绑定、过期、群号不符或重复请求会返回错误。群内提交验证码的消息不进入提醒缓存。
+- 提醒文字只引导发言者私聊获取绑定码。服务端用原消息的回复序号 1 发送，插件不要再对同一条消息同时 send。成功返回 `{"id":50,"ok":true,"data":{"id":"QQ返回的消息ID"}}`（简化），仅表明提醒已发送，不能当作绑定成功。请求处理后即消费候选消息，发送失败也不自动重试。若原消息是查服命令，受理提醒时也取消其离线计时。
+- 私聊不需要 askForIdentity。私聊没有绑定时，可直接用事件顶层 `user_openid` 回复。用户可从私聊开始整个流程，不要求先收到群提醒。
+
+#### 用户如何完成绑定
+
+1. 首次私聊自动收到六位码。之后私聊发送 `绑定` 重新获取，旧码立即失效。若没有收到码，发送 `绑定` 重试。首次普通私聊的自动回复使用 `msg_seq=2`，给插件保留序号 1。显式获取码时使用序号 1。
+2. 在需要关联的群发送 `绑定 583921`（数字替换为本人收到的码）。仅接收 @ 的群需要按该群规则 @ 机器人。服务端检查原始发言成员，不使用插件指定的成员。绑定指令由服务端处理，插件不要重复处理或记录码。
+3. 验证成功时，当前这条群消息广播的 `user_id` 已为数字，后续关联私聊和该群也使用该编号。服务端在群里提示重新发送原指令，不会重放先前的业务操作。需要绑定另一群时重新取码。解绑仍由可信插件使用 `unbind` 完成。
+
+验证码仅在内存中保存，五分钟有效，重启失效。群里提交后先消耗再校验绑定冲突，失败也需重新获取。同一群成员在 60 秒窗口内输错五次后，窗口结束前不再接受尝试。请只使用自己私聊收到的码，勿转发。群消息公开，码在机器人收到之前仍可能泄露。绑定只能证明提交者持有码，涉及敏感操作还需业务侧核验。
+
 ### 编号如何变化
 
-`base_uid` 是每条原始身份在磁盘上的基础编号。顶层 `user_id` 是当前关联关系下的业务编号。两者有时不同。编号在同一套 CSV 中从 10001 自增，不能据此推断用户数或要求连续。
+`base_uid` 是每条原始身份在磁盘上的基础编号。顶层 `user_id` 只在私聊与至少一个群成员关联后显示数字。两者有时不同。编号在同一套 CSV 中从 10001 自增，不能据此推断用户数或要求连续。
 
 | 顺序 | 服务端观察到的身份 | 结果 |
 | --- | --- | --- |
-| 1 | 私聊 U，统一标识 X | 私聊基础编号 10001，对外返回 10001 |
+| 1 | 私聊 U，统一标识 X | 私聊基础编号 10001，事件返回 null |
 | 2 | 群 G 的 M，也携带 X | 群成员基础编号 10002，因 X 相同仍返回 10001 |
 | 3 | 群 G 的 N，缺少统一标识 | 群成员基础编号 10003，暂时只能群聊 |
 | 4 | 运营者核实 N 对应私聊 V，V 的基础编号为 10004，双方均无统一标识 | 手动绑定后 N 对外返回 10004，用 10003 查询也解析到 10004 |
-| 5 | 解除 N 的手动关联，且没有其他关联 | N 恢复 10003，V 保留 10004 |
+| 5 | 解除 N 的手动关联，且没有其他关联 | N 与 V 内部保留各自编号，对外都返回 null |
 
 - 非空 `union_openid` 相同的身份共用最小基础编号，群与群之间也能关联。没有私聊身份时，即使两个群已识别出同一个人，仍不能向该用户发私聊。
 - 手动绑定采用私聊方当前编号。有相同统一标识的群成员可共享这一关联。平台确认的私聊匹配优先于矛盾的手动绑定。若同一统一标识出现多个互相矛盾的手动目标，程序不会随意选择其中一个。
@@ -304,7 +348,7 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 <a id="binding-api"></a>
 ## 8. 查询和绑定示例
 
-以下示例延续上表。每组先给插件请求，再给服务端示例响应。所有 UID 都是 JSON 数字，OpenID 都是字符串。不要同时提供 `user_id` 和 `user_openid`。
+以下示例延续上表。每组先给插件请求，再给服务端示例响应。已绑定的 UID 为 JSON 数字，未绑定时为 null，OpenID 都是字符串。不要同时提供 `user_id` 和 `user_openid`。
 
 ### 8.1 按成员查身份
 
@@ -320,7 +364,7 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 | --- | --- |
 | `source: "union"` | 已通过统一标识匹配私聊 |
 | `source: "manual"` | 有效手动关联，可能继承自同一统一标识的其他群成员 |
-| `source: "none"` | 暂无私聊关联。已见过的群成员仍可有自己的 UID |
+| `source: "none"` | 暂无私聊关联。群成员仍保留内部编号，对外返回 null |
 | `manual_conflict: true` | 该行保存的手动目标与实际解析结果不符，核实后再解除或重绑 |
 
 指定 `group_openid` 就进入成员查询分支，必须同时提供 `member_openid`。未知成员返回 `user_id:null`、`user_openid:null` 和 `source:"none"`，只读查询不会分配编号。
@@ -341,17 +385,17 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 
 ### 8.3 手动绑定
 
-先核实双方归属。以下示例假设私聊 V 已经出现，UID 为 10004。
+先核实双方归属。以下示例用已知私聊 OpenID 绑定尚未关联的 V。
 
 ```json
-{"id":43,"action":"bind","group_openid":"G","member_openid":"N","user_id":10004}
+{"id":43,"action":"bind","group_openid":"G","member_openid":"N","user_openid":"V"}
 ```
 
 ```json
 {"id":43,"ok":true,"data":{"user_id":10004,"user_openid":"V","source":"manual","manual_conflict":false}}
 ```
 
-也可用 `"user_openid":"V"` 替换 `"user_id":10004`。直接给 OpenID 可以创建本地私聊记录，但不会验证该 OpenID 真实存在或可以接收消息。按 UID 绑定必须已能解析到私聊目标。重复绑定同一有效目标不覆盖已有记录，改绑到不同目标会报错。自动关联不能被手动覆盖。
+若已通过其他群取得有效数字 UID，也可用 `"user_id":10004` 替换 `"user_openid":"V"`。直接给 OpenID 可以创建本地私聊记录，但不会验证该 OpenID 真实存在或可以接收消息。按 UID 绑定必须已能解析到私聊目标。重复绑定同一有效目标不覆盖已有记录，改绑到不同目标会报错。自动关联不能被手动覆盖。
 
 ### 8.4 解除手动绑定
 
@@ -360,7 +404,7 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 ```
 
 ```json
-{"id":44,"ok":true,"data":{"user_id":10003,"user_openid":null,"source":"none","manual_conflict":false}}
+{"id":44,"ok":true,"data":{"user_id":null,"user_openid":null,"source":"none","manual_conflict":false}}
 ```
 
 只移除指定行的手动记录。若该行没有手动记录，会返回 `没有手动绑定`。自动关联或其他群的有效手动关联仍可能生效，以响应中的 `source` 和 `user_id` 为准。
@@ -373,9 +417,9 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 `private.csv`
 
 ```csv
-app_id,user_openid,union_openid,base_uid
-123456,U,X,10001
-123456,V,,10004
+app_id,user_openid,union_openid,base_uid,private_seen
+123456,U,X,10001,1
+123456,V,,10004,1
 ```
 
 `group_G.csv`
@@ -387,7 +431,7 @@ app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid
 ```
 
 - 启动时扫描所有分群文件并重建内存索引。按 UID、群成员或私聊身份定位的平均时间为 O(1)，输出 k 条成员结果为 O(k)。首次发现、绑定或合并会更新相关索引并重写有变动的文件。单文件原子写入，多个文件之间没有事务。
-- **升级前停服并备份整套 CSV 和配置**。旧版分群表及私聊表若仅缺 `base_uid` 列，启动时会补齐已有数据行。若发现更早的 `bindings.csv`，程序会停止，需要先单独迁移，切勿直接删掉唯一副本。
+- **升级前停服并备份整套 CSV 和配置**。旧表缺少 `base_uid` 时会自动补齐。`private_seen` 为 1 表示已收到私聊，0 表示仅由管理接口预建。旧私聊表没有该列时按已私聊处理，老用户可发送“绑定”获取码。若发现更早的 `bindings.csv`，程序会停止，需要先单独迁移，切勿直接删掉唯一副本。
 - **换机时一起迁移**配置、所有 CSV 和插件业务数据，使用同一 AppID，确认没有第二个进程同时写入。更换机器人使用独立目录。重建空表会重新分配编号，可能与旧业务数据冲突。
 - 文件按固定表头和逗号分隔，不能用带引号或多行字段的普通电子表格任意改写。不要手动修改基础编号或在服务运行时替换表。恢复后先检查典型用户的正反向 `lookup`，再开放涉及资产的插件。
 - `.gitignore` 排除本机 `config.yaml`、`*.csv` 和 `QQBotUtil` 可执行文件。Git 仓库不包含用户映射备份。
@@ -402,8 +446,9 @@ app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid
 | 步骤 | 操作 | 预期观察 |
 | --- | --- | --- |
 | 1 | 启动服务，发送 auth 和 status | 两次 `ok:true`，QQ 就绪后 `online:true` |
-| 2 | 运行最小客户端，私聊发 `ping` | 收到私聊事件及数字 UID，原会话收到一次 `pong` |
+| 2 | 运行最小客户端，私聊发 `ping` | 收到私聊事件及一次 `pong`，未绑定时 UID 为 null，首次私聊另收到绑定码 |
 | 3 | 分别在群全量和群 @ 场景发消息 | 核对事件名、群标识、成员标识、实际正文；只有精确的 `ping` 会触发示例回复 |
+| 3a | 未绑定群成员触发需身份命令，插件发送 askForIdentity，私聊取码后在群中提交 | 群里只提示去私聊；成功确认后该条消息及后续关联消息出现数字 UID；旧码不能再次使用 |
 | 4 | 用已核实的测试身份做 lookup、bind、反查、unbind | 确认编号、关联来源和解除结果，重启后再次核对 |
 | 5 | 分别有、无业务插件响应时发送 `cf` | 有效回复及时取消计时；否则约 3 秒后尝试发送离线提示 |
 | 6 | 用独立消息分别试 URL 图、Base64 图、文本引用和两种 Markdown | 检查 WS 响应与 QQ 实际显示，区分本地参数错误和 QQ 权限限制 |
@@ -437,6 +482,7 @@ app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid
 | [QQ.swift](Sources/QQ.swift) | QQ 令牌、网关心跳与重连、事件去重、目标解析、上传和发送 |
 | [Message.swift](Sources/Message.swift) | WS 消息参数校验与 QQ 请求体转换 |
 | [Bindings.swift](Sources/Bindings.swift) | CSV 读写、迁移、绑定冲突和 lookup 返回值 |
+| [IdentityChallenge.swift](Sources/IdentityChallenge.swift) | 一次性绑定码、过期清理、失败限次及群内确认 |
 | [IdentityIndex.swift](Sources/IdentityIndex.swift) | 基础编号、统一身份、旧编号解析与反向索引 |
 
 QQ 平台参考资料用于核对上游行为。其他项目的配置和调用格式不能直接作为本机 WS 请求。

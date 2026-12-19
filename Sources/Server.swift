@@ -12,6 +12,7 @@ import Network
     let token:String
     let qq:QQ
     let bindings:Bindings
+    private let challenge = IdentityChallenge()
     var peers = [UUID:Peer]()
     static var current:Server?
     static func main() {
@@ -128,6 +129,8 @@ import Network
             } else {
                 switch action {
                 case "status": response["online"] = qq.online
+                case "askForIdentity":
+                    response["data"] = try await askForIdentity(req)
                 case "send":
                     response["data"] = try await qq.send(req,bindings:bindings) { scene,target,message in
                         let key = Query(scene:scene,target:target,message:message)
@@ -147,6 +150,44 @@ import Network
         let message: String
     }
     private var queries = [Query:Task<Void,Never>]()
+
+    // Remember only the sender and routing key. Keep no message content.
+    private struct Recent {
+        let key:Query
+        let member:Bindings.Member
+        let expires:ContinuousClock.Instant
+    }
+    private var recent = [Query:Recent]()
+    private var slots = [Recent?](repeating:nil,count:4096)
+    private var cursor = 0
+
+    private func remember(_ member:Bindings.Member, message:String) {
+        let key = Query(scene:"group",target:member.group,message:message)
+        guard recent[key] == nil else { return }
+        if let old = slots[cursor], recent[old.key]?.expires == old.expires {
+            recent[old.key] = nil
+        }
+        let item = Recent(key:key,member:member,expires:ContinuousClock.now.advanced(by:.seconds(120)))
+        slots[cursor] = item
+        cursor = (cursor + 1) % slots.count
+        recent[key] = item
+    }
+
+    private func askForIdentity(_ req:JSON) async throws -> JSON {
+        let group = try identifier(req["group_openid"])
+        guard let message = req["msg_id"] as? String, !message.isEmpty else {
+            throw Failure("askForIdentity 需要原群消息 msg_id")
+        }
+        let key = Query(scene:"group",target:group,message:message)
+        guard let item = recent.removeValue(forKey:key), item.expires > ContinuousClock.now else {
+            throw Failure("找不到待提醒的群消息，可能已处理或过期")
+        }
+        guard bindings.lookup(item.member) == nil else { throw Failure("该群成员已绑定") }
+        queries.removeValue(forKey:key)?.cancel()
+        let reply:JSON = ["scene":"group","group_openid":group,"msg_id":message,
+                           "content":"此功能需要绑定身份。请私聊机器人发送「绑定」，再回本群发送「绑定 六位码」。请只使用自己收到的码。"]
+        return try await qq.send(reply,bindings:bindings)
+    }
 
     private func scheduleFallback(_ kind:String, _ d:JSON, _ author:JSON) {
         guard let content = d["content"] as? String, content == "cf" || content == "查服",
@@ -168,24 +209,73 @@ import Network
         }
     }
 
+    private func issuePrivateCode(user:String, message:String, explicit:Bool) {
+        let code:String
+        do { code = try challenge.issue(for:user) }
+        catch { print("无法生成绑定码",error.localizedDescription); return }
+        let content = "请在需要绑定的群发送「绑定 " + code + "」，5 分钟内有效，仅可使用一次。只使用自己收到的码。重新获取请私聊发送「绑定」。"
+        // Leave sequence 1 available for plugin replies to the first ordinary message.
+        let reply:JSON = ["scene":"private","user_openid":user,"msg_id":message,
+                          "msg_seq":explicit ? 1 : 2,"content":content]
+        Task {
+            do { _ = try await qq.send(reply,bindings:bindings) }
+            catch {
+                challenge.revoke(code,user:user)
+                print("绑定码发送失败，请私聊发送「绑定」重试")
+            }
+        }
+    }
+
+    private func confirmGroupCode(_ code:String, key:Bindings.Member, message:String) {
+        let result = challenge.confirm(code,member:key,bindings:bindings)
+        let reply:JSON = ["scene":"group","group_openid":key.group,"msg_id":message,"content":result]
+        Task {
+            do { _ = try await qq.send(reply,bindings:bindings) }
+            catch { print("绑定结果通知发送失败") }
+        }
+    }
+
     func broadcast(_ kind:String,_ d:JSON) {
         let author = d["author"] as? JSON ?? [:]
         scheduleFallback(kind,d,author)
         let union = author["union_openid"] as? String
-        var payload:JSON = ["event":kind,"data":d]
+        let content = d["content"] as? String ?? ""
+        let message = d["id"] as? String ?? ""
+        let direct = kind == "C2C_MESSAGE_CREATE"
+        let code = direct ? nil : IdentityChallenge.groupCode(content,isAt:kind == "GROUP_AT_MESSAGE_CREATE")
+        var payload:JSON = ["event":kind,"data":d,"user_id":NSNull()]
         do {
             if kind == "C2C_MESSAGE_CREATE" {
                 let user = try identifier(author["user_openid"] ?? author["id"])
+                let first = bindings.isFirstPrivate(user)
                 try bindings.observe(nil,user:user,union:union)
-                payload["user_id"] = bindings.ids.uid(user)
+                let explicit = content.trimmingCharacters(in:.whitespacesAndNewlines) == "绑定"
+                if (first || explicit) && !message.isEmpty {
+                    issuePrivateCode(user:user,message:message,explicit:explicit)
+                }
+                payload["user_id"] = bindings.publicID(bindings.ids.uid(user))
                 payload["user_openid"] = user
             } else {
                 let key = try Bindings.Member(d["group_openid"],author["member_openid"] ?? author["id"])
                 try bindings.observe(key,user:nil,union:union)
-                payload["user_id"] = bindings.ids.uid(key)
-                payload["user_openid"] = bindings.lookup(key)
+                if let code {
+                    if !message.isEmpty { confirmGroupCode(code,key:key,message:message) }
+                    else { challenge.invalidate(code) }
+                }
+                if let user = bindings.lookup(key) {
+                    payload["user_id"] = bindings.publicID(bindings.ids.uid(key))
+                    payload["user_openid"] = user
+                } else if code == nil && !message.isEmpty {
+                    remember(key,message:message)
+                }
             }
-        } catch { payload["binding_error"] = error.localizedDescription }
+        } catch {
+            if let code {
+                challenge.invalidate(code)
+                print("群绑定身份校验失败")
+            }
+            payload["binding_error"] = error.localizedDescription
+        }
         guard let bytes = try? encode(payload) else { return }
         for (id,peer) in peers where peer.authenticated { send(id,bytes) }
     }
