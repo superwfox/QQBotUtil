@@ -68,7 +68,12 @@ func encode(_ json: JSON) throws -> Data {
         switch req["scene"] as? String {
         case "private":
             route = "users"
-            if req["member_openid"] != nil {
+            if let uid = req["user_id"] {
+                guard req["member_openid"] == nil, req["user_openid"] == nil else {
+                    throw Failure("请仅指定一种私聊目标")
+                }
+                target = try bindings.privateTarget(uid)
+            } else if req["member_openid"] != nil {
                 let key = try Bindings.Member(req["group_openid"],req["member_openid"])
                 guard req["user_openid"] == nil, let user = bindings.lookup(key) else {
                     throw Failure("群成员未关联私聊身份或重复指定目标")

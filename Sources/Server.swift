@@ -177,10 +177,12 @@ import Network
             if kind == "C2C_MESSAGE_CREATE" {
                 let user = try identifier(author["user_openid"] ?? author["id"])
                 try bindings.observe(nil,user:user,union:union)
+                payload["user_id"] = bindings.ids.uid(user)
                 payload["user_openid"] = user
             } else {
                 let key = try Bindings.Member(d["group_openid"],author["member_openid"] ?? author["id"])
                 try bindings.observe(key,user:nil,union:union)
+                payload["user_id"] = bindings.ids.uid(key)
                 payload["user_openid"] = bindings.lookup(key)
             }
         } catch { payload["binding_error"] = error.localizedDescription }

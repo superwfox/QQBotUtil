@@ -1,59 +1,233 @@
 # QQBotUtil
 
-单机器人 macOS 服务。Swift + Foundation + Network，无第三方依赖。
+QQBotUtil 在一台 Mac 上连接一个 QQ 官方机器人。它向 QQ 发起出站 WSS 连接，在本机监听 **`ws://127.0.0.1:3001/`**。插件作为 WebSocket 客户端连接，收取消息、发送回复、查询或绑定用户。插件只需要本机令牌，不需要 QQ AppSecret。
 
-首次克隆后，在项目目录运行以下命令创建本机配置并生成随机令牌。已有 config.yaml 时会保留原文件。
+**交接版本**　本文对应含 [IdentityIndex.swift](Sources/IdentityIndex.swift) 的源码。若检出版本没有这个文件，请先核对交付版本。早期版本不返回 `user_id`，协议没有版本协商。
+
+| 你的任务 | 从这里开始 |
+| --- | --- |
+| 首次部署或更换 Mac | [安装与配置](#setup) · [CSV 与迁移](#storage) |
+| 写一个插件 | [最小客户端](#client) · [连接协议](#wire) · [接收事件](#events) |
+| 发送、回复和查服 | [发送消息](#send) · [查服的 3 秒规则](#fallback) |
+| 接入用户系统 | [身份与绑定](#identity) · [查询和绑定示例](#binding-api) |
+| 联调或维护 | [验收与排障](#ops) · [源码与参考](#refs) |
+
+**先记住三个字段**。用事件顶层 `user_id` 识别用户，用事件 `data.id` 填回复的 `msg_id`，用插件自己生成的 `id` 匹配请求和响应。群回复还需要原事件的 `data.group_openid`。
+
+<a id="setup"></a>
+## 1. 安装与配置
+
+服务端使用 macOS 的 Foundation、Network 和 Swift 并发，无第三方运行依赖。开发机为 Apple Silicon、Swift 6.4.2，编译使用 Swift 5 语言模式。其他系统版本与架构未做兼容性验证。
+
+1. 在 QQ 开放平台取得机器人 AppID 和 AppSecret，确认私聊、群聊、全量消息等所需能力及出口 IP 设置。确认机器人已加入目标群，群内接收模式符合预期。无需把本机 3001 端口映射到公网。
+2. 用 `swiftc --version` 确认本机已有 Swift 工具链。没有时安装 Xcode 或 Command Line Tools。首次获取项目可以执行以下命令，已有项目直接进入项目目录。
+
+```sh
+git clone https://github.com/superwfox/QQBotUtil.git
+cd QQBotUtil
+```
+
+3. 在项目目录从 [config.example.yaml](config.example.yaml) 生成配置。以下命令保留已有配置，生成的令牌不会打印到终端。
 
 ```sh
 if [ ! -e config.yaml ]; then
-    (umask 077 && sed "s/^ws_token:.*/ws_token: \"$(openssl rand -hex 32)\"/" config.example.yaml > config.yaml)
+    (
+        set -e
+        umask 077
+        token=$(openssl rand -hex 32)
+        sed "s/^ws_token:.*/ws_token: \"$token\"/" config.example.yaml > config.yaml
+    )
 fi
 ```
 
-1. 在同目录 config.yaml 填 QQ 机器人 AppID 和 AppSecret（ClientSecret），保留随机生成的 ws_token。配置支持平铺的四个键、双引号字符串、十进制端口和整行 # 注释，不支持完整 YAML 语法。更改后重启。
-2. 在 QQ 平台开通单聊、群聊与需要的全量权限，在目标群开启接收所有消息。按平台要求设置出口 IP 白名单。程序主动连接 QQ 的 WSS 网关，无需公网入站端口。
-3. 双击 Start.command 或在终端运行 ./QQBotUtil。脚本仅在二进制缺失或源码更新时用本机 swiftc 编译。看到 READY 表示 QQ 登录成功。Ctrl+C 停止。同目录只运行一个实例。
-4. 本机连接 ws://127.0.0.1:3001/ 。不要公开转发该端口。所有已认证客户端均可收到全部事件、修改绑定、代机器人发言，须保护配置和 CSV。
+4. 编辑 `config.yaml`，填写前两项，保留随机令牌。配置与 CSV 都相对于可执行文件所在目录解析。配置变更需重启。
 
-## 本机协议
+| 键 | 取值及用途 |
+| --- | --- |
+| `app_id` | 必填，数字组成的字符串，建议加双引号 |
+| `app_secret` | 必填，非空，在 QQ 平台也称 ClientSecret，仅服务端持有 |
+| `ws_port` | 1 至 65535 的十进制整数，省略时为 3001 |
+| `ws_token` | 必填，至少 24 个字符，插件鉴权时作为 `token` 发送 |
 
-每个 JSON 对象单独发一个文本帧。10 秒内先 auth，错误直接断开。请求 id 可选，响应回显 id 和 ok，失败附 error。online 是 QQ 网关当前连接状态。最多 32 个连接，鉴权消息上限 64 KiB，入站消息上限 12 MiB，积压超过 4 MiB 断开。无历史回放。
+解析器只读平铺的四个键，允许空行和整行 `#` 注释。双引号值按 JSON 字符串解析。不要使用单引号、行尾注释、嵌套结构、重复或额外键。
 
-```jsonl
-{"id":1,"action":"auth","token":"替换成配置中的 ws_token"}
-{"id":2,"action":"status"}
-{"id":3,"action":"send","scene":"private","user_openid":"U","content":"你好"}
-{"id":4,"action":"send","scene":"group","group_openid":"G","content":"大家好"}
-{"id":5,"action":"send","scene":"group","group_openid":"G","content":"收到","msg_id":"原消息的 data.id","msg_seq":1}
-{"id":6,"action":"bind","group_openid":"G","member_openid":"M","user_openid":"U"}
-{"id":7,"action":"lookup","group_openid":"G","member_openid":"M"}
-{"id":8,"action":"lookup","user_openid":"U"}
-{"id":9,"action":"send","scene":"private","group_openid":"G","member_openid":"M","content":"通过关联找到私聊目标"}
-{"id":10,"action":"unbind","group_openid":"G","member_openid":"M"}
+5. 运行 `./Start.command` 或在 Finder 双击它。脚本在可执行文件不存在或 Swift 源码更新时编译。需要强制重新编译时执行 `swiftc -swift-version 5 -O Sources/*.swift -o QQBotUtil`。已编译时也可以直接运行 `./QQBotUtil`。在终端按 Ctrl+C 停止，同一目录只运行一个实例。
+
+| 终端输出 | 含义 |
+| --- | --- |
+| `ws://127.0.0.1:3001` | 本机监听就绪，可连接插件 |
+| `QQ READY` / `QQ RESUMED` | QQ 网关已登录或恢复会话 |
+| `QQ 连接中断` | 查看后续错误。程序自动重连，等待间隔从 2 秒逐步增至最多 60 秒 |
+
+**权限边界**　所有持有 `ws_token` 的客户端都能接收全部事件、查询和修改绑定、使用机器人发送消息。当前没有插件级别的权限划分。只给可信插件分发令牌，避免把配置、CSV、完整消息或图片 Base64 写入共享日志。轮换本机令牌后要重启服务并更新插件。
+
+<a id="client"></a>
+## 2. 最小客户端
+
+下面是独立的 Node.js 示例，使用本机已有的 Node.js 26 内置 WebSocket，无需 npm 包。服务端自身不需要 Node.js。把代码放入插件工作目录的 `example.mjs`，用插件配置或进程环境注入 `QQBOT_WS_TOKEN`，运行 `node example.mjs`。自定义端口可设置 `QQBOT_WS_URL`。请勿将令牌写入代码仓库。
+
+示例只对内容精确等于 `ping` 的消息回复 `pong`。在可控的测试会话运行一个实例即可。它不处理查服，也不会虚报业务服务器在线。
+
+```js
+const token = process.env.QQBOT_WS_TOKEN
+if (!token) throw new Error("缺少 QQBOT_WS_TOKEN")
+const ws = new WebSocket(process.env.QQBOT_WS_URL ?? "ws://127.0.0.1:3001/")
+let nextID = 0
+let ready = false
+const pending = new Map()
+
+function request(action, fields = {}) {
+  const id = ++nextID
+  pending.set(id, action)
+  ws.send(JSON.stringify({ id, action, ...fields }))
+}
+
+ws.onopen = () => request("auth", { token })
+ws.onmessage = ({ data }) => {
+  const m = JSON.parse(data)
+  if (!m.event) {
+    const action = pending.get(m.id)
+    pending.delete(m.id)
+    if (!m.ok) return console.error(action, m.error)
+    if (action === "auth") {
+      ready = true
+      console.log("已鉴权，QQ 在线状态", m.online)
+    } else {
+      console.log(action, m.id, "请求成功")
+    }
+    return
+  }
+
+  if (!ready || m.binding_error || !Number.isSafeInteger(m.user_id)) return
+  const d = m.data
+  if (d?.content !== "ping" || !d.id) return
+  let target
+  if (m.event === "C2C_MESSAGE_CREATE") {
+    target = { scene: "private", user_id: m.user_id }
+  } else if (["GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"].includes(m.event)
+             && d.group_openid) {
+    target = { scene: "group", group_openid: d.group_openid }
+  } else return
+  request("send", { ...target, type: "reply", msg_id: d.id, content: "pong" })
+}
+ws.onerror = () => console.error("WebSocket 连接出错")
+ws.onclose = ({ code }) => {
+  ready = false
+  console.log("连接已关闭", code, "结果未知的请求数", pending.size)
+  pending.clear()
+}
 ```
 
-## 发送消息
+正式插件还应实现请求超时、断线退避重连和重新鉴权。断线时把未完成的发送标为结果未知。请先核对实际发送结果，避免自动重发造成重复消息。
 
-所有示例在 auth 成功后使用，每行是一个完整的 JSON 文本帧。四类消息均可发往群聊或私聊。将示例中的 G、M、U 换成事件中的真实 OpenID，不能用数字群号或 QQ 号。
+<a id="wire"></a>
+## 3. 连接协议
+
+每条消息使用一个 UTF-8 WebSocket 文本消息，载荷为单个 JSON 对象。下文 `jsonl` 每行都是独立的消息，分别发送。不要把整段示例拼成一次请求，也不要把响应发回服务端。
+
+| 方向 | 判别字段 | 处理方式 |
+| --- | --- | --- |
+| 插件 → 服务端 | `action` | `auth`、`status`、`send`、`lookup`、`bind`、`unbind` |
+| 服务端 → 请求方 | `ok` | 请求带 `id` 时原样回显。成功按操作返回 `online` 或 `data`，失败返回 `error` 字符串 |
+| 服务端 → 所有已鉴权插件 | `event` | QQ 异步事件，无需另发订阅请求，不用回 ACK |
+
+### 鉴权与状态
+
+连接后 10 秒内先发第一行，收到成功响应再发第二行。每个连接只鉴权一次。
+
+```jsonl
+{"id":1,"action":"auth","token":"替换成本机配置中的ws_token"}
+{"id":2,"action":"status"}
+```
+
+可能收到以下响应。两次请求之间 QQ 网关刚好上线。
+
+```jsonl
+{"id":1,"ok":true,"online":false}
+{"id":2,"ok":true,"online":true}
+```
+
+`ok` 表示这次本机请求成功，`online` 只表示 QQ 网关的连接状态。它不能说明游戏服务器是否在线。请求 `id` 可省略，建议每个在途请求使用不同的字符串或整数。服务端不按该字段去重。业务事件可能在响应之前到达。
+
+| 限制 | 当前行为 |
+| --- | --- |
+| 连接数 | 最多 32 个，含尚未鉴权的连接 |
+| 鉴权 | 首次操作错误、令牌错误、超过 10 秒或鉴权消息超过 64 KiB 会断开，可能没有错误响应 |
+| 消息大小 | 入站上限 12 MiB，使用文本消息。二进制消息会断开连接。协议层 Ping 自动回 Pong |
+| 慢客户端 | 单连接待发数据累计超过 4 MiB 会断开。所有客户端独立接收，断线期间没有插件消息回放 |
+| 同一连接的并发 | 服务端处理完当前请求才读取下一条。图片上传或接口等待可能阻塞后面的查服回复 |
+| 多插件 | 所有已认证连接都会看到同一条事件，建议按命令指定唯一回复方，避免多个插件重复回复 |
+
+<a id="events"></a>
+## 4. 接收事件
+
+QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data`。字段随平台和消息类型变化，示例仅展示相关字段。示例中的 U、G、M、X、MSG 等均为占位符，使用时替换为事件里的实际值。
+
+| 事件 | 消息来源 | 回复目标 |
+| --- | --- | --- |
+| `C2C_MESSAGE_CREATE` | 私聊 | `scene=private` 和顶层 `user_id` |
+| `GROUP_MESSAGE_CREATE` | 群全量，普通消息也可到达 | `scene=group` 和 `data.group_openid` |
+| `GROUP_AT_MESSAGE_CREATE` | 群内 @ 机器人 | 与群全量相同，注意检查实际的 `content` |
+
+下面三条事件中，前两条通过 X 关联到同一个用户。第三条只识别到群内身份，顶层没有 `user_openid`。
+
+```jsonl
+{"event":"C2C_MESSAGE_CREATE","user_id":10001,"user_openid":"U","data":{"id":"MSG1","author":{"user_openid":"U","union_openid":"X"},"content":"ping"}}
+{"event":"GROUP_MESSAGE_CREATE","user_id":10001,"user_openid":"U","data":{"id":"MSG2","group_openid":"G","author":{"member_openid":"M","union_openid":"X"},"content":"查服"}}
+{"event":"GROUP_AT_MESSAGE_CREATE","user_id":10003,"data":{"id":"MSG3","group_openid":"G","author":{"member_openid":"N"},"content":"ping"}}
+```
+
+| 字段 | 类型和用途 |
+| --- | --- |
+| `user_id` | 本机分配的整数，业务识别发送者使用。与真实 QQ 号无关，可能因合并而变化 |
+| `user_openid` | 可选字符串。已知的私聊目标，群成员未关联时省略 |
+| `data.id` | QQ 消息 ID，按字符串原样保留，回复时传入 `msg_id` |
+| `data.group_openid` | 群会话标识。群路由必须使用这个值 |
+| `data.author.user_openid` | 私聊发送者。该键缺失时服务端尝试使用 `author.id` |
+| `data.author.member_openid` | 群内成员。该键缺失时尝试使用 `author.id`，与群标识组成一对 |
+| `data.author.union_openid` | 可选，跨身份自动匹配依据，缺失或空字符串不会触发自动合并 |
+| `data.content` / `data.attachments` | QQ 原始正文和附件，可能缺失或为空。接收图片时读取附件，不会自动转成 Base64 |
+| `binding_error` | 身份解析、冲突或写入失败。可能缺少顶层身份字段，跳过依赖身份的操作并排查错误 |
+
+插件应容忍未知字段。服务端对带消息 ID 的事件做有限的内存去重，使用 `data.id`、`data.msg_seq` 和可读取的对象型 `data.message_scene.ext.msg_idx`。重启后该缓存清空。积分、购买或权限变更等操作需要插件自行持久化去重。
+
+<a id="send"></a>
+## 5. 发送消息
+
+所有请求使用 `action: "send"`，选择一个目标和一种内容格式。以下发送示例彼此独立。仅在当前机器人有相应权限时尝试主动发送。带 `msg_id` 的消息需要与原会话一致，回复窗口和次数由 QQ 决定。
 
 | 目标 | 字段 |
 | --- | --- |
 | 群聊 | `"scene":"group","group_openid":"G"` |
-| 私聊 | `"scene":"private","user_openid":"U"` |
-| 通过已关联的群成员发私聊 | `"scene":"private","group_openid":"G","member_openid":"M"` |
+| 私聊，推荐 | `"scene":"private","user_id":10001`，需要已知私聊身份 |
+| 私聊，直接指定 | `"scene":"private","user_openid":"U"` |
+| 通过群成员发私聊 | `"scene":"private","group_openid":"G","member_openid":"M"`，需要已关联 |
 
-### 1. 图片 image
+私聊三种写法只选一种。群消息的 ID 不能用于给群成员发私聊。服务端只负责组装请求，无法预先保证 QQ 一定接受目标或内容。
+
+### 5.1 图片 image
 
 第一条示例使用 QQ 可访问的公网图片直链，第二条使用本地图片的标准 Base64 字符串。url 和 file_data 只能选一个。请替换示例地址或占位文字。不要传本机路径、换行或 data:image/png;base64, 前缀。原图本机限制 8 MiB，平台可能另有限制。可选 content 为图片说明。
 
 ```jsonl
 {"id":11,"action":"send","type":"image","scene":"group","group_openid":"G","url":"https://example.com/status.png"}
-{"id":12,"action":"send","type":"image","scene":"private","user_openid":"U","file_data":"替换为图片的Base64","msg_id":"MSG","msg_seq":1}
+{"id":12,"action":"send","type":"image","scene":"private","user_id":10001,"file_data":"替换为图片的Base64","msg_id":"MSG1","msg_seq":1}
+```
+
+在第 2 节客户端中，可在文件顶部导入 `import { readFile } from "node:fs/promises"`，然后在已鉴权的异步业务处理函数里执行下列片段。使用插件自己生成的可信图片，先替换文件路径和目标 UID。
+
+```js
+const bytes = await readFile("./status.png")
+if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error("图片大小超限")
+request("send", {
+  scene: "private", user_id: 10001, type: "image",
+  file_data: bytes.toString("base64")
+})
 ```
 
 程序先向目标会话的 /files 上传，再用 file_info 发送富媒体消息。上传失败时不执行第二步。
 
-### 2. 回复 reply 与引用框
+### 5.2 回复 reply 与引用框
 
 普通回复使用同一会话原事件的 data.id 作为 msg_id。需要在 QQ 中显示引用框时，额外传 message_reference.message_id，使用原消息的 msg_idx 字符串。若 data.message_scene.ext 是数组，从中取带 msg_idx 的项；若是对象，取其中的 msg_idx。没有该索引就省略 message_reference。不要把本机请求 id 或 data.id 填入引用框字段。
 
@@ -64,7 +238,7 @@ fi
 
 reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加 msg_id 回复，支持可选的 message_reference。对同一消息多次回复时手动递增 msg_seq，默认从 1 开始。群消息的 msg_id 不能用作私聊回复。查服计时在收到匹配且通过本地校验的请求时取消，包括图片上传之前。QQ 后续发送失败会返回错误，不重新计时。
 
-### 3. 普通文本 text
+### 5.3 普通文本 text
 
 省略 type 默认发送文本，兼容原有请求。省略 msg_id 时尝试主动发送，权限和额度由 QQ 判断。
 
@@ -73,7 +247,7 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 {"id":16,"action":"send","scene":"private","user_openid":"U","content":"你好"}
 ```
 
-### 4. Markdown
+### 5.4 Markdown
 
 原文使用 content，模板使用平台提供的 custom_template_id 和对应的 params，两种格式互斥。模板参数 values 是字符串数组。原生 Markdown 与模板是否可用取决于机器人权限，失败时不自动改发纯文本。
 
@@ -82,35 +256,192 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 {"id":18,"action":"send","type":"markdown","scene":"private","user_openid":"U","custom_template_id":"替换为模板ID","params":[{"key":"title","values":["服务器状态"]},{"key":"status","values":["在线"]}]}
 ```
 
-### 返回值
+### 5.5 返回值
 
-请求 id 由客户端自定，建议每次不同，用于从异步事件流中找到返回值。成功时 data 是 QQ 返回的对象，失败时 error 是错误说明。以下为简化示例。超时不会自动重发。
+请求 id 由客户端自定，建议每次不同，用于从异步事件流中找到返回值。成功时 data 是 QQ 返回的对象，失败时 error 是错误说明。以下为简化示例，其中失败响应对应请求 `{"id":19,"action":"send","type":"reply","scene":"group","group_openid":"G","content":"收到"}`。超时不会自动重发。
 
 ```jsonl
 {"id":15,"ok":true,"data":{"id":"QQ返回的消息ID"}}
-{"id":13,"ok":false,"error":"回复需要原消息 msg_id"}
+{"id":19,"ok":false,"error":"回复需要原消息 msg_id"}
 ```
 
-## 事件与绑定
+<a id="fallback"></a>
+## 6. 查服的 3 秒规则
 
-认证后自动推送 C2C_MESSAGE_CREATE、GROUP_MESSAGE_CREATE 和 GROUP_AT_MESSAGE_CREATE。保留 QQ 事件 d 的原始字段到 data，除查服超时提示外不自动回复。下面是简化示例。
+当且仅当 `data.content` 全文等于 `cf` 或 `查服`，并且消息 ID 和会话目标有效时，服务端从收到 QQ 消息开始独立计时。区分大小写，不去掉空格、换行或 @ 前缀。`CF`、`cf `、`查服一下` 都不触发。即使没有插件连接，计时也会开始。
+
+以第 4 节的群全量事件 MSG2 为例。业务插件确认服务器在线后，应让服务端在 3 秒内处理到以下请求。
 
 ```json
-{"event":"GROUP_MESSAGE_CREATE","user_openid":"U","data":{"id":"MSG","group_openid":"G","author":{"member_openid":"M","union_openid":"X"},"content":"你好"}}
+{"id":30,"action":"send","scene":"group","group_openid":"G","type":"reply","msg_id":"MSG2","msg_seq":1,"content":"服务器在线，当前 8/16 人"}
 ```
 
-私聊取 data.author.user_openid，群内取 data.group_openid 与 data.author.member_openid。收到两侧相同且非空的 author.union_openid 后自动匹配。群事件顶层 user_openid 仅在已关联时提供，写入失败或身份异常时检查 binding_error。缺少统一标识时请先核实双方身份再 bind。手动绑定不能覆盖已有关联。若后来平台信息与手动绑定冲突，优先使用平台匹配，无可靠匹配时停用矛盾的手动记录。lookup 返回 source 和 manual_conflict。unbind 只清除手动记录。
+1. 服务端按场景、实际目标和 `msg_id` 匹配。任一已鉴权插件的合法回复均可取消该消息的计时。状态查询、主动推送、别的消息和跨会话回复无效。
+2. 本地校验通过后立即取消，早于 QQ API 调用和图片上传。发送失败时插件会收到错误，服务端不会重启计时。
+3. 未及时取消时，服务端直接向原会话回复 **服务器当前离线**，使用原消息 ID 和 `msg_seq=1`。失败只记终端日志，没有独立的 WS 超时通知。该提示表示未及时收到插件回复，不代表做过游戏服探测。
+4. 超时后仍可能收到迟到的请求。插件应设置短于 3 秒的业务截止时间，放弃过期回复。为查服分配独立连接可以避免被大图上传阻塞。不要让其他连接也处理同一命令。
 
-### 同目录身份文件
+<a id="identity"></a>
+## 7. 身份与绑定
 
-首次启动创建 `private.csv`，保存私聊用户与 union_openid。各群第一次保存成员身份时创建 `group_<group_openid>.csv`，记录该群成员、统一标识和手动绑定。群标识取自 QQ 事件，其中的斜杠编码为 %2F。仅原子重写变动的文件，不保存聊天正文。请勿在运行中修改文件。更换机器人前先停服并备份移走所有身份 CSV。检测到旧 bindings.csv 会停止启动，避免静默忽略旧数据。
+### 编号如何变化
 
-启动时加载所有文件，建立双向索引。按群成员查私聊和按私聊定位跨群成员集合均为平均 O(1)，输出 k 条结果为 O(k)。直接用原有 lookup 和 user_openid 即可跨群查询，结果顺序不固定。成员变更写入成本随该群记录数增长，私聊变更写入成本随私聊记录数增长。
+`base_uid` 是每条原始身份在磁盘上的基础编号。顶层 `user_id` 是当前关联关系下的业务编号。两者有时不同。编号在同一套 CSV 中从 10001 自增，不能据此推断用户数或要求连续。
 
-协议参考 [py-qqbot](https://github.com/x7z-cc/py-qqbot/blob/main/user.md)、[GoQQBot](https://programcx.github.io/GoQQBot/server-api/messages/group/)、[腾讯 QQBot 插件](https://github.com/tencent-connect/openclaw-qqbot)。
+| 顺序 | 服务端观察到的身份 | 结果 |
+| --- | --- | --- |
+| 1 | 私聊 U，统一标识 X | 私聊基础编号 10001，对外返回 10001 |
+| 2 | 群 G 的 M，也携带 X | 群成员基础编号 10002，因 X 相同仍返回 10001 |
+| 3 | 群 G 的 N，缺少统一标识 | 群成员基础编号 10003，暂时只能群聊 |
+| 4 | 运营者核实 N 对应私聊 V，V 的基础编号为 10004，双方均无统一标识 | 手动绑定后 N 对外返回 10004，用 10003 查询也解析到 10004 |
+| 5 | 解除 N 的手动关联，且没有其他关联 | N 恢复 10003，V 保留 10004 |
 
-## 查服超时回复
+- 非空 `union_openid` 相同的身份共用最小基础编号，群与群之间也能关联。没有私聊身份时，即使两个群已识别出同一个人，仍不能向该用户发私聊。
+- 手动绑定采用私聊方当前编号。有相同统一标识的群成员可共享这一关联。平台确认的私聊匹配优先于矛盾的手动绑定。若同一统一标识出现多个互相矛盾的手动目标，程序不会随意选择其中一个。
+- 已有身份的统一标识发生变化，或同一个统一标识被不同私聊用户占用时，检查 `binding_error`。不要按昵称或数字 QQ 号推断关联，也不要依据未经核实的群消息执行绑定。
+- 插件要按最新事件或 `lookup` 的结果更新用户索引。基础编号可用来查当前归属，解绑后归属可能再次变化。服务端不会广播独立的合并、解绑通知，也不会迁移插件的积分、存档或权限。涉及资产或权限时保留原始身份与变更记录，重新核验归属。
 
-私聊、群全量或群 @ 事件的 data.content 严格等于 `cf` 或 `查服` 时，从收到事件开始等待 3 秒。区分大小写，不去除空白或 @ 前缀。即使没有本机客户端连接，也会计时。
+<a id="binding-api"></a>
+## 8. 查询和绑定示例
 
-已认证客户端应在 3 秒内发出有效的 send 请求，scene 和目标必须与原会话一致，msg_id 必须是原事件的 data.id。收到请求即取消该条消息的计时，不等待 QQ 返回。其他消息、status、未带 msg_id 的主动发送均不算响应。超时后机器人直接向原会话回复「服务器当前离线」，使用 msg_seq 1。客户端应避免超时后继续回复。
+以下示例延续上表。每组先给插件请求，再给服务端示例响应。所有 UID 都是 JSON 数字，OpenID 都是字符串。不要同时提供 `user_id` 和 `user_openid`。
+
+### 8.1 按成员查身份
+
+```json
+{"id":40,"action":"lookup","group_openid":"G","member_openid":"M"}
+```
+
+```json
+{"id":40,"ok":true,"data":{"user_id":10001,"user_openid":"U","source":"union","manual_conflict":false}}
+```
+
+| 返回字段 | 含义 |
+| --- | --- |
+| `source: "union"` | 已通过统一标识匹配私聊 |
+| `source: "manual"` | 有效手动关联，可能继承自同一统一标识的其他群成员 |
+| `source: "none"` | 暂无私聊关联。已见过的群成员仍可有自己的 UID |
+| `manual_conflict: true` | 该行保存的手动目标与实际解析结果不符，核实后再解除或重绑 |
+
+指定 `group_openid` 就进入成员查询分支，必须同时提供 `member_openid`。未知成员返回 `user_id:null`、`user_openid:null` 和 `source:"none"`，只读查询不会分配编号。
+
+### 8.2 按 UID 或私聊 OpenID 反查所有群
+
+```jsonl
+{"id":41,"action":"lookup","user_id":10001}
+{"id":42,"action":"lookup","user_openid":"U"}
+```
+
+```jsonl
+{"id":41,"ok":true,"data":{"user_id":10001,"user_openid":"U","members":[{"group_openid":"G","member_openid":"M"}]}}
+{"id":42,"ok":true,"data":{"user_id":10001,"user_openid":"U","members":[{"group_openid":"G","member_openid":"M"}]}}
+```
+
+`members` 顺序不固定，表示当前已记录的身份，不能据此判断用户是否仍在群内。未知数字 UID 会返回 `ok:false` 和 `未知 uid`。未知私聊 OpenID 则返回 `ok:true`，`data` 为 `{"members":[],"user_id":null}`。已知但只有群身份的 UID 可以反查群，私聊字段为 `null`。
+
+### 8.3 手动绑定
+
+先核实双方归属。以下示例假设私聊 V 已经出现，UID 为 10004。
+
+```json
+{"id":43,"action":"bind","group_openid":"G","member_openid":"N","user_id":10004}
+```
+
+```json
+{"id":43,"ok":true,"data":{"user_id":10004,"user_openid":"V","source":"manual","manual_conflict":false}}
+```
+
+也可用 `"user_openid":"V"` 替换 `"user_id":10004`。直接给 OpenID 可以创建本地私聊记录，但不会验证该 OpenID 真实存在或可以接收消息。按 UID 绑定必须已能解析到私聊目标。重复绑定同一有效目标不覆盖已有记录，改绑到不同目标会报错。自动关联不能被手动覆盖。
+
+### 8.4 解除手动绑定
+
+```json
+{"id":44,"action":"unbind","group_openid":"G","member_openid":"N"}
+```
+
+```json
+{"id":44,"ok":true,"data":{"user_id":10003,"user_openid":null,"source":"none","manual_conflict":false}}
+```
+
+只移除指定行的手动记录。若该行没有手动记录，会返回 `没有手动绑定`。自动关联或其他群的有效手动关联仍可能生效，以响应中的 `source` 和 `user_id` 为准。
+
+<a id="storage"></a>
+## 9. CSV 与迁移
+
+首次使用有效配置启动时创建 `private.csv`，记录群身份时创建 `group_<group_openid>.csv`。文件名里的斜杠编码为 `%2F`。程序只保存身份映射，不保存消息正文。示例对应第 7 节第 4 步，AppID 是占位值。
+
+`private.csv`
+
+```csv
+app_id,user_openid,union_openid,base_uid
+123456,U,X,10001
+123456,V,,10004
+```
+
+`group_G.csv`
+
+```csv
+app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid
+123456,G,M,X,,10002
+123456,G,N,,V,10003
+```
+
+- 启动时扫描所有分群文件并重建内存索引。按 UID、群成员或私聊身份定位的平均时间为 O(1)，输出 k 条成员结果为 O(k)。首次发现、绑定或合并会更新相关索引并重写有变动的文件。单文件原子写入，多个文件之间没有事务。
+- **升级前停服并备份整套 CSV 和配置**。旧版分群表及私聊表若仅缺 `base_uid` 列，启动时会补齐已有数据行。若发现更早的 `bindings.csv`，程序会停止，需要先单独迁移，切勿直接删掉唯一副本。
+- **换机时一起迁移**配置、所有 CSV 和插件业务数据，使用同一 AppID，确认没有第二个进程同时写入。更换机器人使用独立目录。重建空表会重新分配编号，可能与旧业务数据冲突。
+- 文件按固定表头和逗号分隔，不能用带引号或多行字段的普通电子表格任意改写。不要手动修改基础编号或在服务运行时替换表。恢复后先检查典型用户的正反向 `lookup`，再开放涉及资产的插件。
+- `.gitignore` 排除本机 `config.yaml`、`*.csv` 和 `QQBotUtil` 可执行文件。Git 仓库不包含用户映射备份。
+
+<a id="ops"></a>
+## 10. 联调与排障
+
+### 建议交接验收顺序
+
+下面是联调清单，尚未使用真实机器人逐项验收。请在授权的测试会话中操作，发消息和绑定都会产生实际影响。
+
+| 步骤 | 操作 | 预期观察 |
+| --- | --- | --- |
+| 1 | 启动服务，发送 auth 和 status | 两次 `ok:true`，QQ 就绪后 `online:true` |
+| 2 | 运行最小客户端，私聊发 `ping` | 收到私聊事件及数字 UID，原会话收到一次 `pong` |
+| 3 | 分别在群全量和群 @ 场景发消息 | 核对事件名、群标识、成员标识、实际正文；只有精确的 `ping` 会触发示例回复 |
+| 4 | 用已核实的测试身份做 lookup、bind、反查、unbind | 确认编号、关联来源和解除结果，重启后再次核对 |
+| 5 | 分别有、无业务插件响应时发送 `cf` | 有效回复及时取消计时；否则约 3 秒后尝试发送离线提示 |
+| 6 | 用独立消息分别试 URL 图、Base64 图、文本引用和两种 Markdown | 检查 WS 响应与 QQ 实际显示，区分本地参数错误和 QQ 权限限制 |
+
+### 常见故障
+
+| 现象或错误 | 优先检查 |
+| --- | --- |
+| 连接被拒绝 | 是否已启动，地址是否为 IPv4 回环，端口是否与配置相同，有无端口占用 |
+| 刚连接就断开 | 是否先发 auth、令牌是否正确、是否用了文本消息、连接数和消息大小是否超限 |
+| `ok:true` 但 `online:false` | 查看 QQ 登录日志、AppID、AppSecret、网络与平台出口设置 |
+| 私聊正常但收不到普通群消息 | 核对群内接收模式、机器人权限与插件对两种群事件名的处理 |
+| `user_id 暂无私聊身份` | 先按 UID 查询，确认收到过对应私聊或已完成可信绑定 |
+| `未知 uid` 或 `uid 必须是数字` | 使用本机事件中的 JSON 整数，核对是否换过 AppID 或缺失 CSV |
+| `binding_error` 或启动时 CSV 校验失败 | 停止依赖身份的业务，检查写权限、磁盘、表头、AppID、重复编号及统一标识冲突 |
+| 发送失败或 `QQ HTTP … code=…` | 核对目标、原消息 ID、回复序号、时限、权限、图片来源与模板参数。保留脱敏错误及请求 ID |
+| 收到离线提示后又收到业务回复 | 查插件是否超过 3 秒、同一连接是否正上传图片、是否有多个插件处理同一命令 |
+| 断线后漏消息或重复入账 | 插件无历史回放，检查重连鉴权、业务幂等记录与结果未知的在途请求 |
+
+错误按 `ok:false` 处理。`error` 是可读信息，当前没有独立的稳定机器错误码。QQ HTTP 请求的超时设置为 15 秒，图片上传、获取令牌和正式发送可能涉及多个请求，不能把单次超时当成整个操作的总时限。
+
+<a id="refs"></a>
+## 11. 源码与参考
+
+本机 WS 字段、UID、CSV 和超时逻辑由此项目定义。排查协议问题时优先查看同一版本的下面几个文件。
+
+| 文件 | 维护入口 |
+| --- | --- |
+| [Start.command](Start.command) · [config.example.yaml](config.example.yaml) | 编译、启动、配置模板 |
+| [Server.swift](Sources/Server.swift) | 监听、鉴权、请求分发、事件广播、查服计时 |
+| [QQ.swift](Sources/QQ.swift) | QQ 令牌、网关心跳与重连、事件去重、目标解析、上传和发送 |
+| [Message.swift](Sources/Message.swift) | WS 消息参数校验与 QQ 请求体转换 |
+| [Bindings.swift](Sources/Bindings.swift) | CSV 读写、迁移、绑定冲突和 lookup 返回值 |
+| [IdentityIndex.swift](Sources/IdentityIndex.swift) | 基础编号、统一身份、旧编号解析与反向索引 |
+
+QQ 平台参考资料用于核对上游行为。其他项目的配置和调用格式不能直接作为本机 WS 请求。
+
+- [腾讯 QQBot 插件](https://github.com/tencent-connect/openclaw-qqbot) 提供 QQ 网关接入与群消息模式的实践参考。
+- [py-qqbot 的群消息接收说明](https://github.com/x7z-cc/py-qqbot/blob/main/user.md) 和 [GoQQBot 的群聊事件说明](https://programcx.github.io/GoQQBot/server-api/messages/group/) 对照群全量、群 @ 和群成员标识。
+- [腾讯 QQBot 的消息引用说明](https://github.com/tencent-connect/openclaw-qqbot/discussions/167) 介绍消息索引和引用关系。[图片上传讨论](https://github.com/tencent-connect/openclaw-qqbot/issues/297) 记录了两步发送及长图压缩的实测差异。
+- [PureChatNext 的 QQ 消息协议整理](https://next-docs.purechat.cn/docs/self-hosting/channels/qq/protocol) 可用于对照原生与模板 Markdown 的上游结构。实际权限、限制和显示效果以当前机器人平台配置和接口结果为准。
