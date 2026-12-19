@@ -1,0 +1,190 @@
+import Foundation
+import Network
+
+@main @MainActor final class Server {
+    final class Peer {
+        let socket:NWConnection
+        var authenticated = false
+        var pending = 0
+        init(_ socket:NWConnection) { self.socket = socket }
+    }
+    let listener:NWListener
+    let token:String
+    let qq:QQ
+    let bindings:Bindings
+    var peers = [UUID:Peer]()
+    static var current:Server?
+    static func main() {
+        umask(0o077)
+        do {
+            let root = URL(fileURLWithPath:CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+            let config = try String(contentsOf:root.appendingPathComponent("config.yaml"), encoding:.utf8)
+            var fields = [String:String]()
+            for line in config.split(whereSeparator: { $0.isNewline }) {
+                let s = line.trimmingCharacters(in:.whitespaces)
+                if s.isEmpty || s.hasPrefix("#") { continue }
+                let pair = s.split(separator:":",maxSplits:1,omittingEmptySubsequences:false)
+                let k = String(pair[0])
+                guard pair.count == 2, ["app_id","app_secret","ws_port","ws_token"].contains(k),
+                      fields[k] == nil else { throw Failure("config.yaml 字段不正确或重复") }
+                let v = pair[1].trimmingCharacters(in:.whitespaces)
+                if v.hasPrefix("\"") {
+                    fields[k] = try JSONDecoder().decode(String.self,from:Data(v.utf8))
+                } else { fields[k] = v }
+            }
+            guard let app = fields["app_id"], !app.isEmpty, app.allSatisfy({ $0.isNumber }),
+                  let secret = fields["app_secret"], !secret.isEmpty,
+                  let token = fields["ws_token"],token.count >= 24,
+                  let p = UInt16(fields["ws_port"] ?? "3001"), p > 0,
+                  let port = NWEndpoint.Port(rawValue:p) else {
+                throw Failure("请填写 config.yaml 中的 app_id 和 app_secret，检查端口及至少 24 位的 ws_token")
+            }
+            current = try Server(port,token,QQ(app:app,secret:secret),
+                Bindings(root,app:app))
+            dispatchMain()
+        } catch { print(error.localizedDescription); exit(1) }
+    }
+
+    init(_ port:NWEndpoint.Port,_ token:String,_ qq:QQ,_ bindings:Bindings) throws {
+        self.qq = qq
+        self.token = token
+        self.bindings = bindings
+        let options = NWProtocolWebSocket.Options()
+        options.autoReplyPing = true
+        options.maximumMessageSize = 12 * 1024 * 1024
+        let params = NWParameters.tcp
+        params.defaultProtocolStack.applicationProtocols.insert(options,at:0)
+        params.requiredLocalEndpoint = .hostPort(host:.ipv4(.loopback),port:port)
+        listener = try NWListener(using:params)
+        listener.newConnectionHandler = { [weak self] c in
+            Task { @MainActor in self?.accept(c) }
+        }
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: print("ws://127.0.0.1:\(port)")
+            case .failed(let error): print(error); exit(1)
+            default: break
+            }
+        }
+        qq.event = { [weak self] kind,d in self?.broadcast(kind,d) }
+        listener.start(queue:.main)
+        Task { await qq.run() }
+    }
+
+    func accept(_ c:NWConnection) {
+        guard peers.count < 32 else { c.cancel(); return }
+        let id = UUID()
+        peers[id] = Peer(c)
+        c.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled: Task { @MainActor in self?.drop(id) }
+            default: break
+            }
+        }
+        c.start(queue:.main)
+        receive(id)
+        DispatchQueue.main.asyncAfter(deadline:.now()+10) { [weak self] in
+            if self?.peers[id]?.authenticated == false { self?.drop(id) }
+        }
+    }
+    func drop(_ id:UUID) { peers.removeValue(forKey:id)?.socket.cancel() }
+    func receive(_ id:UUID) {
+        peers[id]?.socket.receiveMessage { [weak self] data,ctx,_,error in
+            let meta = ctx?.protocolMetadata(definition:NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+            Task { @MainActor in
+                guard let self else { return }
+                guard error == nil, let op = meta?.opcode, op != .close else { self.drop(id); return }
+                if op == .ping || op == .pong { self.receive(id); return }
+                guard op == .text, let data else { self.drop(id); return }
+                await self.handle(id,data)
+                self.receive(id)
+            }
+        }
+    }
+    func send(_ id:UUID,_ data:Data) {
+        guard let peer = peers[id] else { return }
+        guard peer.pending + data.count <= 4*1024*1024 else { drop(id); return }
+        peer.pending += data.count
+        let ctx = NWConnection.ContentContext(identifier:"json", metadata:[NWProtocolWebSocket.Metadata(opcode:.text)])
+        peer.socket.send(content:data,contentContext:ctx,isComplete:true,completion:.contentProcessed { [weak self] err in
+            Task { @MainActor in
+                self?.peers[id]?.pending -= data.count
+                if err != nil { self?.drop(id) }
+            }
+        })
+    }
+    func handle(_ id:UUID,_ data:Data) async {
+        guard let peer = peers[id] else { return }
+        guard peer.authenticated || data.count <= 65536 else { drop(id); return }
+        var response:JSON = ["ok":false]
+        do {
+            let req = try object(data)
+            response["id"] = req["id"]
+            let action = req["action"] as? String ?? ""
+            if !peer.authenticated {
+                guard action == "auth", req["token"] as? String == token else { drop(id); return }
+                peer.authenticated = true
+                response["online"] = qq.online
+            } else {
+                switch action {
+                case "status": response["online"] = qq.online
+                case "send":
+                    response["data"] = try await qq.send(req,bindings:bindings) { scene,target,message in
+                        let key = Query(scene:scene,target:target,message:message)
+                        self.queries.removeValue(forKey:key)?.cancel()
+                    }
+                case "lookup","bind","unbind": response["data"] = try bindings.command(action,req)
+                default: throw Failure("未知 action")
+                }
+            }
+            response["ok"] = true
+        } catch { response["error"] = error.localizedDescription }
+        if let result = try? encode(response) { send(id,result) }
+    }
+    private struct Query: Hashable {
+        let scene: String
+        let target: String
+        let message: String
+    }
+    private var queries = [Query:Task<Void,Never>]()
+
+    private func scheduleFallback(_ kind:String, _ d:JSON, _ author:JSON) {
+        guard let content = d["content"] as? String, content == "cf" || content == "查服",
+              let message = d["id"] as? String, !message.isEmpty else { return }
+        let direct = kind == "C2C_MESSAGE_CREATE"
+        let field = direct ? "user_openid" : "group_openid"
+        let recipient = direct ? (author["user_openid"] ?? author["id"]) : d["group_openid"]
+        guard let target = try? identifier(recipient) else { return }
+        let key = Query(scene:direct ? "private" : "group",target:target,message:message)
+        guard queries[key] == nil else { return }
+        let deadline = ContinuousClock.now.advanced(by:.seconds(3))
+        queries[key] = Task { [weak self] in
+            do { try await Task.sleep(until:deadline,clock:.continuous) } catch { return }
+            guard !Task.isCancelled, let self, self.queries.removeValue(forKey:key) != nil else { return }
+            let reply:JSON = ["scene":key.scene,field:target,"msg_id":message,
+                              "msg_seq":1,"content":"服务器当前离线"]
+            do { _ = try await self.qq.send(reply,bindings:self.bindings) }
+            catch { print("查服超时回复失败",error.localizedDescription) }
+        }
+    }
+
+    func broadcast(_ kind:String,_ d:JSON) {
+        let author = d["author"] as? JSON ?? [:]
+        scheduleFallback(kind,d,author)
+        let union = author["union_openid"] as? String
+        var payload:JSON = ["event":kind,"data":d]
+        do {
+            if kind == "C2C_MESSAGE_CREATE" {
+                let user = try identifier(author["user_openid"] ?? author["id"])
+                try bindings.observe(nil,user:user,union:union)
+                payload["user_openid"] = user
+            } else {
+                let key = try Bindings.Member(d["group_openid"],author["member_openid"] ?? author["id"])
+                try bindings.observe(key,user:nil,union:union)
+                payload["user_openid"] = bindings.lookup(key)
+            }
+        } catch { payload["binding_error"] = error.localizedDescription }
+        guard let bytes = try? encode(payload) else { return }
+        for (id,peer) in peers where peer.authenticated { send(id,bytes) }
+    }
+}
