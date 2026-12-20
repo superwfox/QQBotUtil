@@ -1,6 +1,6 @@
 # QQBotUtil
 
-QQBotUtil 在一台 Mac 上连接一个 QQ 官方机器人。它向 QQ 发起出站 WSS 连接，在本机监听 **`ws://127.0.0.1:3001/`**。插件作为 WebSocket 客户端连接，收取消息、发送回复、查询或绑定用户。插件只需要本机令牌，不需要 QQ AppSecret。
+QQBotUtil 在一台 Mac 上连接一个 QQ 官方机器人。它向 QQ 发起出站 WSS 连接，在本机监听 **`ws://127.0.0.1:3001/`**。插件作为 WebSocket 客户端连接，收取消息、发送回复、查询或绑定用户。默认使用本机令牌鉴权，也可显式关闭。插件不需要 QQ AppSecret。
 
 **交接版本**　本文对应含 [IdentityChallenge.swift](Sources/IdentityChallenge.swift) 的源码。若检出版本没有这个文件，请先核对交付版本。早期版本可能为未绑定用户返回数字 `user_id` 或省略该字段，协议没有版本协商。
 
@@ -17,7 +17,7 @@ QQBotUtil 在一台 Mac 上连接一个 QQ 官方机器人。它向 QQ 发起出
 <a id="setup"></a>
 ## 1. 安装与配置
 
-服务端使用 macOS 的 Foundation、Network 和 Swift 并发，无第三方运行依赖。开发机为 Apple Silicon、Swift 6.4.2，编译使用 Swift 5 语言模式。其他系统版本与架构未做兼容性验证。
+服务端使用 macOS 的 Foundation、Network 和 Swift 并发，无第三方运行依赖。最低部署目标为 **macOS 15.0**。启动脚本按当前架构编译，使用 Swift 5 语言模式。开发机为 Apple Silicon、Swift 6.4.2，已核对 arm64 产物的最低系统版本，未在 macOS 15 真机或 Intel Mac 上运行验证。
 
 1. 在 QQ 开放平台取得机器人 AppID 和 AppSecret，确认私聊、群聊、全量消息等所需能力及出口 IP 设置。确认机器人已加入目标群，群内接收模式符合预期。无需把本机 3001 端口映射到公网。
 2. 用 `swiftc --version` 确认本机已有 Swift 工具链。没有时安装 Xcode 或 Command Line Tools。首次获取项目可以执行以下命令，已有项目直接进入项目目录。
@@ -40,18 +40,18 @@ if [ ! -e config.yaml ]; then
 fi
 ```
 
-4. 编辑 `config.yaml`，填写前两项，保留随机令牌。配置与 CSV 都相对于可执行文件所在目录解析。配置变更需重启。
+4. 编辑 `config.yaml`，填写前两项，建议保留随机令牌。配置与 CSV 都相对于可执行文件所在目录解析。配置变更需重启。
 
 | 键 | 取值及用途 |
 | --- | --- |
 | `app_id` | 必填，数字组成的字符串，建议加双引号 |
 | `app_secret` | 必填，非空，在 QQ 平台也称 ClientSecret，仅服务端持有 |
 | `ws_port` | 1 至 65535 的十进制整数，省略时为 3001 |
-| `ws_token` | 必填，至少 24 个字符，插件鉴权时作为 `token` 发送 |
+| `ws_token` | 必须有此键。正常使用至少 24 个字符，插件作为 `token` 发送。只有显式双引号空字符串 `""` 才关闭本机 WS 鉴权 |
 
 解析器只读平铺的四个键，允许空行和整行 `#` 注释。双引号值按 JSON 字符串解析。不要使用单引号、行尾注释、嵌套结构、重复或额外键。
 
-5. 运行 `./Start.command` 或在 Finder 双击它。脚本在可执行文件不存在或 Swift 源码更新时编译。需要强制重新编译时执行 `swiftc -swift-version 5 -O Sources/*.swift -o QQBotUtil`。已编译时也可以直接运行 `./QQBotUtil`。在终端按 Ctrl+C 停止，同一目录只运行一个实例。
+5. 运行 `./Start.command` 或在 Finder 双击它。脚本检查当前架构对应的最低系统版本。产物不存在、架构不匹配、最低目标不是 15.0、脚本或源码较新时自动重新编译。需要强制重新编译时执行 `swiftc -target "$(uname -m)-apple-macosx15.0" -swift-version 5 -O Sources/*.swift -o QQBotUtil`。已编译时也可以直接运行 `./QQBotUtil`。在终端按 Ctrl+C 停止，同一目录只运行一个实例。
 
 | 终端输出 | 含义 |
 | --- | --- |
@@ -59,18 +59,32 @@ fi
 | `QQ READY` / `QQ RESUMED` | QQ 网关已登录或恢复会话 |
 | `QQ 连接中断` | 查看后续错误。程序自动重连，等待间隔从 2 秒逐步增至最多 60 秒 |
 
+**从 macOS 27 目标的旧版本升级**　若看到 `dyld: Symbol not found: _swift_coroFrameAlloc`，先在项目目录运行新版 `./Start.command`，不要直接运行旧二进制。仅改 YAML 无法解决加载错误。使用 `xcrun vtool -show-build ./QQBotUtil` 查看 `minos 15.0`。构建 SDK 版本可以更高。若只有二进制且没有编译工具，请使用同架构、以 macOS 15 为最低目标重新构建的产物。
+
+### 可选的本机免鉴权模式
+
+在现有 `config.yaml` 中**替换**令牌行，保留 QQ 凭据和端口，重启服务。
+
+```yaml
+ws_token: ""
+```
+
+- 连接建立后即可接收事件和调用所有 action，无需先发 auth，也没有 10 秒鉴权期限。旧客户端仍可发送 auth，此时服务端仅返回在线状态，不验证传入的令牌。此开关不影响机器人登录 QQ。
+- 省略该键、只写 `ws_token:`、使用短令牌均会拒绝启动。恢复鉴权时填入新的随机令牌，重启并同步更新插件。
+- 服务仍只监听 `127.0.0.1`，保留浏览器直连能力，不检查 Origin。**任何能连接该地址的本机进程或网页都可以收取消息、代发消息、修改绑定**。浏览器自身仍可能限制页面连接。不要把端口转发到公网。
+
 **权限边界**　所有持有 `ws_token` 的客户端都能接收全部事件、查询和修改绑定、使用机器人发送消息。当前没有插件级别的权限划分。只给可信插件分发令牌，避免把配置、CSV、完整消息或图片 Base64 写入共享日志。轮换本机令牌后要重启服务并更新插件。
 
 <a id="client"></a>
 ## 2. 最小客户端
 
-下面是独立的 Node.js 示例，使用本机已有的 Node.js 26 内置 WebSocket，无需 npm 包。服务端自身不需要 Node.js。把代码放入插件工作目录的 `example.mjs`，用插件配置或进程环境注入 `QQBOT_WS_TOKEN`，运行 `node example.mjs`。自定义端口可设置 `QQBOT_WS_URL`。请勿将令牌写入代码仓库。
+下面是独立的 Node.js 示例，使用本机已有的 Node.js 26 内置 WebSocket，无需 npm 包。服务端自身不需要 Node.js。把代码放入插件工作目录的 `example.mjs`，用插件配置或进程环境注入 `QQBOT_WS_TOKEN`，运行 `node example.mjs`。服务端免鉴权时用 `QQBOT_WS_TOKEN="" node example.mjs`。自定义端口可设置 `QQBOT_WS_URL`。请勿将令牌写入代码仓库。
 
 示例只对内容精确等于 `ping` 的消息回复 `pong`。在可控的测试会话运行一个实例即可。它不处理查服，也不会虚报业务服务器在线。
 
 ```js
 const token = process.env.QQBOT_WS_TOKEN
-if (!token) throw new Error("缺少 QQBOT_WS_TOKEN")
+if (token === undefined) throw new Error("缺少 QQBOT_WS_TOKEN")
 const ws = new WebSocket(process.env.QQBOT_WS_URL ?? "ws://127.0.0.1:3001/")
 let nextID = 0
 let ready = false
@@ -82,16 +96,23 @@ function request(action, fields = {}) {
   ws.send(JSON.stringify({ id, action, ...fields }))
 }
 
-ws.onopen = () => request("auth", { token })
+ws.onopen = () => {
+  if (token === "") {
+    ready = true
+    request("status")
+  } else {
+    request("auth", { token })
+  }
+}
 ws.onmessage = ({ data }) => {
   const m = JSON.parse(data)
   if (!m.event) {
     const action = pending.get(m.id)
     pending.delete(m.id)
     if (!m.ok) return console.error(action, m.error)
-    if (action === "auth") {
+    if (action === "auth" || action === "status") {
       ready = true
-      console.log("已鉴权，QQ 在线状态", m.online)
+      console.log("已连接，QQ 在线状态", m.online)
     } else {
       console.log(action, m.id, "请求成功")
     }
@@ -119,7 +140,7 @@ ws.onclose = ({ code }) => {
 }
 ```
 
-正式插件还应实现请求超时、断线退避重连和重新鉴权。断线时把未完成的发送标为结果未知。请先核对实际发送结果，避免自动重发造成重复消息。
+正式插件还应实现请求超时、断线退避重连和按配置重新鉴权。断线时把未完成的发送标为结果未知。请先核对实际发送结果，避免自动重发造成重复消息。
 
 <a id="wire"></a>
 ## 3. 连接协议
@@ -130,11 +151,11 @@ ws.onclose = ({ code }) => {
 | --- | --- | --- |
 | 插件 → 服务端 | `action` | `auth`、`status`、`send`、`lookup`、`bind`、`unbind`、`askForIdentity` |
 | 服务端 → 请求方 | `ok` | 请求带 `id` 时原样回显。成功按操作返回 `online` 或 `data`，失败返回 `error` 字符串 |
-| 服务端 → 所有已鉴权插件 | `event` | QQ 异步事件，无需另发订阅请求，不用回 ACK |
+| 服务端 → 所有已获准连接的插件 | `event` | QQ 异步事件，无需另发订阅请求，不用回 ACK |
 
 ### 鉴权与状态
 
-连接后 10 秒内先发第一行，收到成功响应再发第二行。每个连接只鉴权一次。
+启用鉴权时，连接后 10 秒内先发第一行，收到成功响应再发第二行。每个连接只鉴权一次。免鉴权时可直接发第二行，或不发请求直接接收事件。
 
 ```jsonl
 {"id":1,"action":"auth","token":"替换成本机配置中的ws_token"}
@@ -153,7 +174,7 @@ ws.onclose = ({ code }) => {
 | 限制 | 当前行为 |
 | --- | --- |
 | 连接数 | 最多 32 个，含尚未鉴权的连接 |
-| 鉴权 | 首次操作错误、令牌错误、超过 10 秒或鉴权消息超过 64 KiB 会断开，可能没有错误响应 |
+| 启用鉴权时 | 首次操作错误、令牌错误、超过 10 秒或鉴权消息超过 64 KiB 会断开，可能没有错误响应 |
 | 消息大小 | 入站上限 12 MiB，使用文本消息。二进制消息会断开连接。协议层 Ping 自动回 Pong |
 | 慢客户端 | 单连接待发数据累计超过 4 MiB 会断开。所有客户端独立接收，断线期间没有插件消息回放 |
 | 同一连接的并发 | 服务端处理完当前请求才读取下一条。图片上传或接口等待可能阻塞后面的查服回复 |
@@ -215,7 +236,7 @@ QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data
 {"id":12,"action":"send","type":"image","scene":"private","user_id":10001,"file_data":"替换为图片的Base64","msg_id":"MSG1","msg_seq":1}
 ```
 
-在第 2 节客户端中，可在文件顶部导入 `import { readFile } from "node:fs/promises"`，然后在已鉴权的异步业务处理函数里执行下列片段。使用插件自己生成的可信图片，先替换文件路径和目标 UID。
+在第 2 节客户端中，可在文件顶部导入 `import { readFile } from "node:fs/promises"`，然后在已获准连接的异步业务处理函数里执行下列片段。使用插件自己生成的可信图片，先替换文件路径和目标 UID。
 
 ```js
 const bytes = await readFile("./status.png")
@@ -277,7 +298,7 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 {"id":30,"action":"send","scene":"group","group_openid":"G","type":"reply","msg_id":"MSG2","msg_seq":1,"content":"服务器在线，当前 8/16 人"}
 ```
 
-1. 服务端按场景、实际目标和 `msg_id` 匹配。任一已鉴权插件的合法回复均可取消该消息的计时。状态查询、主动推送、别的消息和跨会话回复无效。
+1. 服务端按场景、实际目标和 `msg_id` 匹配。任一已获准连接的插件的合法回复均可取消该消息的计时。状态查询、主动推送、别的消息和跨会话回复无效。
 2. 本地校验通过后立即取消，早于 QQ API 调用和图片上传。发送失败时插件会收到错误，服务端不会重启计时。
 3. 未及时取消时，服务端直接向原会话回复 **服务器当前离线**，使用原消息 ID 和 `msg_seq=1`。失败只记终端日志，没有独立的 WS 超时通知。该提示表示未及时收到插件回复，不代表做过游戏服探测。
 4. 超时后仍可能收到迟到的请求。插件应设置短于 3 秒的业务截止时间，放弃过期回复。为查服分配独立连接可以避免被大图上传阻塞。不要让其他连接也处理同一命令。
@@ -445,7 +466,7 @@ app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid
 
 | 步骤 | 操作 | 预期观察 |
 | --- | --- | --- |
-| 1 | 启动服务，发送 auth 和 status | 两次 `ok:true`，QQ 就绪后 `online:true` |
+| 1 | 启动服务，按配置发送 auth 或跳过，随后发送 status | 请求返回 `ok:true`，QQ 就绪后 `online:true` |
 | 2 | 运行最小客户端，私聊发 `ping` | 收到私聊事件及一次 `pong`，未绑定时 UID 为 null，首次私聊另收到绑定码 |
 | 3 | 分别在群全量和群 @ 场景发消息 | 核对事件名、群标识、成员标识、实际正文；只有精确的 `ping` 会触发示例回复 |
 | 3a | 未绑定群成员触发需身份命令，插件发送 askForIdentity，私聊取码后在群中提交 | 群里只提示去私聊；成功确认后该条消息及后续关联消息出现数字 UID；旧码不能再次使用 |
@@ -458,7 +479,7 @@ app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid
 | 现象或错误 | 优先检查 |
 | --- | --- |
 | 连接被拒绝 | 是否已启动，地址是否为 IPv4 回环，端口是否与配置相同，有无端口占用 |
-| 刚连接就断开 | 是否先发 auth、令牌是否正确、是否用了文本消息、连接数和消息大小是否超限 |
+| 刚连接就断开 | 鉴权模式下是否先发 auth、令牌是否正确、是否用了文本消息、连接数和消息大小是否超限 |
 | `ok:true` 但 `online:false` | 查看 QQ 登录日志、AppID、AppSecret、网络与平台出口设置 |
 | 私聊正常但收不到普通群消息 | 核对群内接收模式、机器人权限与插件对两种群事件名的处理 |
 | `user_id 暂无私聊身份` | 先按 UID 查询，确认收到过对应私聊或已完成可信绑定 |

@@ -1,4 +1,6 @@
 app_id: ""
 app_secret: ""
 ws_port: 3001
-ws_token: ""
+# 请填入至少 24 个字符的随机令牌。留白会拒绝启动。
+# 仅当允许本机进程及网页直接访问时，将下一行改成 ws_token: ""
+ws_token:

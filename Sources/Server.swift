@@ -29,16 +29,19 @@ import Network
                 guard pair.count == 2, ["app_id","app_secret","ws_port","ws_token"].contains(k),
                       fields[k] == nil else { throw Failure("config.yaml 字段不正确或重复") }
                 let v = pair[1].trimmingCharacters(in:.whitespaces)
+                if k == "ws_token" && v.isEmpty {
+                    throw Failure("ws_token 不能留白。如需关闭鉴权，请显式填写 ws_token: \"\"")
+                }
                 if v.hasPrefix("\"") {
                     fields[k] = try JSONDecoder().decode(String.self,from:Data(v.utf8))
                 } else { fields[k] = v }
             }
             guard let app = fields["app_id"], !app.isEmpty, app.allSatisfy({ $0.isNumber }),
                   let secret = fields["app_secret"], !secret.isEmpty,
-                  let token = fields["ws_token"],token.count >= 24,
+                  let token = fields["ws_token"], token.isEmpty || token.count >= 24,
                   let p = UInt16(fields["ws_port"] ?? "3001"), p > 0,
                   let port = NWEndpoint.Port(rawValue:p) else {
-                throw Failure("请填写 config.yaml 中的 app_id 和 app_secret，检查端口及至少 24 位的 ws_token")
+                throw Failure("请填写 config.yaml 中的 app_id 和 app_secret，检查端口及 ws_token（至少 24 个字符，显式空字符串可关闭鉴权）")
             }
             current = try Server(port,token,QQ(app:app,secret:secret),
                 Bindings(root,app:app))
@@ -51,6 +54,9 @@ import Network
         self.token = token
         self.bindings = bindings
         let options = NWProtocolWebSocket.Options()
+        if token.isEmpty {
+            print("警告：本机 WebSocket 免鉴权，能连接此端口的进程和网页均可读取消息、发送消息和修改绑定。")
+        }
         options.autoReplyPing = true
         options.maximumMessageSize = 12 * 1024 * 1024
         let params = NWParameters.tcp
@@ -75,7 +81,9 @@ import Network
     func accept(_ c:NWConnection) {
         guard peers.count < 32 else { c.cancel(); return }
         let id = UUID()
-        peers[id] = Peer(c)
+        let peer = Peer(c)
+        peer.authenticated = token.isEmpty
+        peers[id] = peer
         c.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled: Task { @MainActor in self?.drop(id) }
@@ -84,6 +92,7 @@ import Network
         }
         c.start(queue:.main)
         receive(id)
+        guard !token.isEmpty else { return }
         DispatchQueue.main.asyncAfter(deadline:.now()+10) { [weak self] in
             if self?.peers[id]?.authenticated == false { self?.drop(id) }
         }
@@ -128,6 +137,7 @@ import Network
                 response["online"] = qq.online
             } else {
                 switch action {
+                case "auth" where token.isEmpty: response["online"] = qq.online
                 case "status": response["online"] = qq.online
                 case "askForIdentity":
                     response["data"] = try await askForIdentity(req)
