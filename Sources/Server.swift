@@ -1,7 +1,12 @@
 import Foundation
 import Network
+import Darwin
 
 @main @MainActor final class Server {
+    private static let colorLogs = isatty(STDOUT_FILENO) == 1 && ProcessInfo.processInfo.environment["TERM"] != "dumb"
+    private static let wsOut = colorLogs ? "\u{001B}[33m[WS 出]\u{001B}[0m" : "[WS 出]"
+    private static let wsIn = colorLogs ? "\u{001B}[34m[WS 收]\u{001B}[0m" : "[WS 收]"
+
     final class Peer {
         let socket:NWConnection
         var authenticated = false
@@ -111,13 +116,39 @@ import Network
             }
         }
     }
-    func send(_ id:UUID,_ data:Data) {
+    private func requestSummary(_ req:JSON) -> String {
+        let action = req["action"] as? String ?? ""
+        let known = ["auth","status","askForIdentity","send","lookup","bind","unbind"]
+        let label = known.contains(action) ? action : "unknown"
+        let raw = (req["id"] as? String) ?? (req["id"] as? NSNumber)?.stringValue ?? "-"
+        let ref = raw.range(of:"^[A-Za-z0-9_.:-]{1,64}$", options:.regularExpression) == nil ? "-" : raw
+        return "\(label) id=\(ref)"
+    }
+
+    private func messageLine(_ content:String?) -> String {
+        guard let content, !content.isEmpty else { return "" }
+        let safe = token.isEmpty ? content : content.replacingOccurrences(of:token,with:"[hidden]")
+        let text = safe.replacingOccurrences(of:"(绑定\\s*|验证码[：: ]*|^\\s*)[0-9]{6}(?![0-9])",
+                                             with:"$1******",options:.regularExpression)
+        let line = text.components(separatedBy:"\r\n").joined(separator:"\n")
+            .components(separatedBy:.newlines).joined(separator:"\\n")
+            .components(separatedBy:.controlCharacters).joined(separator:" ")
+        return "\nrawMsg : " + line
+    }
+
+    func send(_ id:UUID,_ data:Data, summary:String, bodyLine:String = "") {
         guard let peer = peers[id] else { return }
-        guard peer.pending + data.count <= 4*1024*1024 else { drop(id); return }
+        guard peer.pending + data.count <= 4*1024*1024 else {
+            print("\(Server.wsOut) \(id.uuidString.prefix(6)) \(summary) 队列已满\(bodyLine)")
+            drop(id)
+            return
+        }
         peer.pending += data.count
         let ctx = NWConnection.ContentContext(identifier:"json", metadata:[NWProtocolWebSocket.Metadata(opcode:.text)])
         peer.socket.send(content:data,contentContext:ctx,isComplete:true,completion:.contentProcessed { [weak self] err in
             Task { @MainActor in
+                let state = err == nil ? "已发送" : "发送失败"
+                print("\(Server.wsOut) \(id.uuidString.prefix(6)) \(summary) \(state)\(bodyLine)")
                 self?.peers[id]?.pending -= data.count
                 if err != nil { self?.drop(id) }
             }
@@ -127,12 +158,20 @@ import Network
         guard let peer = peers[id] else { return }
         guard peer.authenticated || data.count <= 65536 else { drop(id); return }
         var response:JSON = ["ok":false]
+        var summary = "invalid"
         do {
             let req = try object(data)
+            summary = requestSummary(req)
+            let bodyLine = peer.authenticated && (req["action"] as? String) == "send" ? messageLine(req["content"] as? String) : ""
+            print("\(Server.wsIn) \(id.uuidString.prefix(6)) \(summary) \(data.count)B\(bodyLine)")
             response["id"] = req["id"]
             let action = req["action"] as? String ?? ""
             if !peer.authenticated {
-                guard action == "auth", req["token"] as? String == token else { drop(id); return }
+                guard action == "auth", req["token"] as? String == token else {
+                    print("\(Server.wsIn) \(id.uuidString.prefix(6)) 鉴权失败")
+                    drop(id)
+                    return
+                }
                 peer.authenticated = true
                 response["online"] = qq.online
             } else {
@@ -152,7 +191,14 @@ import Network
             }
             response["ok"] = true
         } catch { response["error"] = error.localizedDescription }
-        if let result = try? encode(response) { send(id,result) }
+        if summary == "invalid" { print("\(Server.wsIn) \(id.uuidString.prefix(6)) 无效请求") }
+        var status = response["ok"] as? Bool == true ? "ok" : "error"
+        if let error = response["error"] as? String,
+           let range = error.range(of:"^QQ HTTP [0-9]+ code=-?[0-9]+", options:.regularExpression) {
+            status += " " + String(error[range])
+        }
+        if let result = try? encode(response) { send(id,result,summary:"\(summary) \(status)") }
+        else { print("\(Server.wsOut) \(summary) 编码失败") }
     }
     private struct Query: Hashable {
         let scene: String
@@ -312,6 +358,8 @@ import Network
             payload["binding_error"] = error.localizedDescription
         }
         guard let bytes = try? encode(payload) else { return }
-        for (id,peer) in peers where peer.authenticated { send(id,bytes) }
+        let summary = payload["binding_error"] == nil ? kind : kind + " binding_error"
+        let bodyLine = messageLine(content)
+        for (id,peer) in peers where peer.authenticated { send(id,bytes,summary:summary,bodyLine:bodyLine) }
     }
 }
