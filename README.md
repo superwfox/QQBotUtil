@@ -189,7 +189,7 @@ QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data
 | --- | --- | --- |
 | `C2C_MESSAGE_CREATE` | 私聊 | `scene=private` 和顶层 `user_openid`，绑定后也可用 `user_id` |
 | `GROUP_MESSAGE_CREATE` | 群全量，普通消息也可到达 | `scene=group` 和 `data.group_openid` |
-| `GROUP_AT_MESSAGE_CREATE` | 群内 @ 机器人 | 与群全量相同，注意检查实际的 `content` |
+| `GROUP_AT_MESSAGE_CREATE` | 群内 @ 机器人 | 包括从群全量消息识别的本机器人提及，保留原始 `data.content` |
 
 以下三条事件按首次接收顺序排列。第一条没有群关联，第二条匹配到相同的 X 后完成关联，之后 U 的私聊也会返回 10001。第三条只识别到群内身份。
 

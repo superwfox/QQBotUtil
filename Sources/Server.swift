@@ -297,7 +297,7 @@ import Darwin
         guard prefix.hasPrefix("<@") || !mentions.isEmpty else { return }
         var targets = Set<String>()
         for item in mentions {
-            if item["bot"] as? Bool == true { continue }
+            if item["is_you"] as? Bool == true || item["bot"] as? Bool == true { continue }
             guard let id = (item["member_openid"] ?? item["id"]) as? String else {
                 payload["unresolved_mention"] = true
                 return
@@ -315,7 +315,23 @@ import Darwin
         payload["mentioned_user_id"] = uid
     }
 
-    func broadcast(_ kind:String,_ d:JSON) {
+    private func mentionsSelf(_ data:JSON) -> Bool {
+        let mentions = data["mentions"] as? [JSON] ?? []
+        if mentions.contains(where: { $0["is_you"] as? Bool == true }) { return true }
+        guard let id = qq.botID, !id.isEmpty else { return false }
+        if !mentions.isEmpty {
+            return mentions.contains { item in
+                guard item["is_you"] as? Bool != false else { return false }
+                return (item["id"] as? String) == id || (item["member_openid"] as? String) == id
+            }
+        }
+        let content = data["content"] as? String ?? ""
+        return content.contains("<@\(id)>") || content.contains("<@!\(id)>")
+    }
+
+    func broadcast(_ rawKind:String,_ d:JSON) {
+        let kind = rawKind == "GROUP_MESSAGE_CREATE" && mentionsSelf(d)
+            ? "GROUP_AT_MESSAGE_CREATE" : rawKind
         let author = d["author"] as? JSON ?? [:]
         scheduleFallback(kind,d,author)
         let union = author["union_openid"] as? String
