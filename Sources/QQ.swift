@@ -16,6 +16,7 @@ func encode(_ json: JSON) throws -> Data {
     private var token = ""
     private var expiry = Date.distantPast
     private var refreshing: Task<String,Error>?
+    private(set) var botID:String?
     private var session = ""
     private var sequence: Int?
     private var awaitingAck = false
@@ -176,6 +177,7 @@ func encode(_ json: JSON) throws -> Data {
                 guard let kind = packet["t"] as? String else { continue }
                 if kind == "READY" || kind == "RESUMED" {
                     timeout.cancel()
+                    if kind == "READY" { botID = (d["user"] as? JSON)?["id"] as? String }
                     online = true
                     if let id = d["session_id"] as? String { session = id }
                     print("QQ",kind)

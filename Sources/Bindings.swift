@@ -43,7 +43,8 @@ final class Bindings {
     private var reverse = [String:Set<Member>]()
     private let root: URL
     private let app: String
-    private let privateHeader = "app_id,user_openid,union_openid,base_uid,private_seen"
+    private let privateHeader = "app_id,user_openid,union_openid,base_uid,private_seen,group_uid"
+    private var anchors = [String:Int]()
     private let groupHeader = "app_id,group_openid,member_openid,union_openid,manual_user_openid,base_uid"
     private var privateFile: URL { root.appendingPathComponent("private.csv") }
 
@@ -61,15 +62,18 @@ final class Bindings {
     private func rows(_ url:URL, _ header:String) throws -> [[String]] {
         let lines = try String(contentsOf:url,encoding:.utf8).split(whereSeparator:{ $0.isNewline })
         let bad = Failure("\(url.lastPathComponent) 格式错误或 AppID 不一致")
-        let withID = header == privateHeader ? String(header.dropLast(",private_seen".count)) : header
+        let previous = String(privateHeader.dropLast(",group_uid".count))
+        let withID = header == privateHeader ? String(previous.dropLast(",private_seen".count)) : header
+        let missingAnchor = header == privateHeader && lines.first.map(String.init) == previous
         let legacy = lines.first == withID.dropLast(",base_uid".count)
         let missingSeen = header == privateHeader && lines.first.map(String.init) == withID
-        guard legacy || missingSeen || lines.first.map(String.init) == header else { throw bad }
+        guard legacy || missingAnchor || missingSeen || lines.first.map(String.init) == header else { throw bad }
         let count = header.split(separator:",").count
         return try lines.dropFirst().map { line in
             var f = line.split(separator:",",omittingEmptySubsequences:false).map(String.init)
             if legacy { f.append("") }
             if header == privateHeader && (legacy || missingSeen) { f.append("1") }
+            if header == privateHeader && (legacy || missingSeen || missingAnchor) { f.append("") }
             guard f.count == count, f[0] == app else { throw bad }
             if !legacy {
                 guard let id = Int(f[header == privateHeader ? 3 : 5]) else { throw bad }
@@ -111,6 +115,10 @@ final class Bindings {
             if f[4] == "0" { awaitingFirstMessage.insert(u) }
             if f[3].isEmpty { savePrivate = true }
             let base = try Int(f[3]) ?? ids.allocate()
+            if !f[5].isEmpty {
+                guard let anchor = Int(f[5]) else { throw Failure("group_uid 格式错误") }
+                anchors[u] = anchor
+            }
             privateBases[u] = base
             try ids.register(base,user:u,union:users[u])
         }
@@ -139,11 +147,10 @@ final class Bindings {
             }
         }
         for value in byMemberUnion.keys { refreshManual(value) }
-        for u in privateBases.keys { ids.refresh(u) }
         for (group,records) in groups {
             for member in records.keys { index(try Member(group,member)) }
         }
-        if savePrivate { try writePrivate(privateBases,users,awaitingFirstMessage) }
+        try reconcile(Set(privateBases.keys), forceWrite:savePrivate, startup:true)
         for g in migrate { try writeGroup(g,groups[g] ?? [:]) }
     }
     private func write(_ header:String, _ rows:[String], _ file:URL) throws {
@@ -151,7 +158,11 @@ final class Bindings {
         try Data(csv.utf8).write(to:file,options:.atomic)
     }
     private func writePrivate(_ bases:[String:Int], _ values:[String:String], _ pending:Set<String>) throws {
-        try write(privateHeader,bases.map { [app,$0.key,values[$0.key] ?? "",String($0.value),pending.contains($0.key) ? "0" : "1"].joined(separator:",") },privateFile)
+        let rows = bases.map { user, base in
+            let anchor = anchors[user].map { String($0) } ?? ""
+            return [app,user,values[user] ?? "",String(base),pending.contains(user) ? "0" : "1",anchor].joined(separator:",")
+        }
+        try write(privateHeader,rows,privateFile)
     }
     private func writeGroup(_ group:String,_ records:[String:Record]) throws {
         let lines = records.map { member,row in
@@ -195,6 +206,23 @@ final class Bindings {
         reverse[u]?.remove(key)
         if reverse[u]?.isEmpty == true { reverse.removeValue(forKey:u) }
     }
+    // Keep the first linked group across restarts, even if a later group has a lower base.
+    private func reconcile(_ touched:Set<String>, forceWrite:Bool = false, startup:Bool = false) throws {
+        var changed = forceWrite
+        for user in touched {
+            let members = reverse[user] ?? []
+            let bases = members.compactMap { record($0)?.base }
+            let old = anchors[user]
+            let anchor = old.flatMap { bases.contains($0) ? $0 : nil } ?? bases.min()
+            ids.refresh(user,anchor:anchor)
+            if old != anchor {
+                anchors[user] = anchor
+                changed = true
+            }
+            if startup || old != anchor { for key in members { index(key) } }
+        }
+        if changed { try writePrivate(privateBases,users,awaitingFirstMessage) }
+    }
     private func save(_ key:Member, _ r:Record) throws {
         var group = groups[key.group] ?? [:]
         group[key.member] = r
@@ -204,6 +232,7 @@ final class Bindings {
             if let others = byMemberUnion[value] { affected.formUnion(others) }
             if let u = byUnion[value], let others = reverse[u] { affected.formUnion(others) }
         }
+        var touched = Set(affected.compactMap { lookup($0) })
         for k in affected { unindex(k) }
         if let old = record(key)?.manual { claims[old]?.remove(key) }
         if let u = r.manual { claims[u,default:[]].insert(key) }
@@ -212,9 +241,10 @@ final class Bindings {
         if let value = r.union {
             byMemberUnion[value,default:[]].insert(key)
             refreshManual(value)
-            if let u = byUnion[value] { ids.refresh(u) }
         }
         for k in affected { index(k) }
+        touched.formUnion(affected.compactMap { lookup($0) })
+        try reconcile(touched)
     }
     private func ensurePrivate(_ u:String,_ value:String?, received:Bool = false) throws {
         var pending = awaitingFirstMessage
@@ -238,14 +268,17 @@ final class Bindings {
         if let value, let others = byMemberUnion[value] { affected.formUnion(others) }
         let linked = Set(affected.compactMap { record($0)?.union })
         for link in linked { affected.formUnion(byMemberUnion[link] ?? []) }
+        var touched = Set(affected.compactMap { lookup($0) })
         for k in affected { unindex(k) }
         privateBases = bases
         users = values
         if let value { byUnion[value] = u }
         try ids.register(base,user:u,union:value)
-        ids.refresh(u)
+        touched.insert(u)
         for link in linked { refreshManual(link) }
         for k in affected { index(k) }
+        touched.formUnion(affected.compactMap { lookup($0) })
+        try reconcile(touched)
     }
     func observe(_ key:Member?, user:String?, union:String?) throws {
         let value = try union.flatMap { $0.isEmpty ? nil : try identifier($0) }
@@ -259,7 +292,7 @@ final class Bindings {
         } else if let user { try ensurePrivate(identifier(user),value,received:true) }
     }
     func publicID(_ uid:Int?) -> Any {
-        guard let uid, ids.user(uid) != nil, !ids.members(uid).isEmpty else { return NSNull() }
+        guard let uid, !ids.members(uid).isEmpty else { return NSNull() }
         return uid
     }
     func privateTarget(_ value:Any?) throws -> String {

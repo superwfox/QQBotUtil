@@ -12,7 +12,7 @@ final class IdentityIndex {
     private var currentPrivate = [String:Int]()
     private var privateByID = [Int:String]()
     private var unionIDs = [String:Int]()
-    private var privateUnions = [String:String]()
+
     private(set) var next = 10001
 
     func reserve(_ id:Int) throws {
@@ -31,19 +31,16 @@ final class IdentityIndex {
         if let user {
             privateOrigins[id] = user
             owners[user] = id
-            privateUnions[user] = union
         }
-        if let union { unionIDs[union] = min(unionIDs[union] ?? id,id) }
+        if member != nil, let union { unionIDs[union] = min(unionIDs[union] ?? id,id) }
     }
-    func refresh(_ user:String) {
-        guard let uid = uid(user) else { return }
-        if let old = currentPrivate[user] { privateByID[old] = nil }
+    func refresh(_ user:String, anchor:Int?) {
+        guard let uid = anchor ?? owners[user] else { return }
+        if let old = currentPrivate[user], privateByID[old] == user { privateByID[old] = nil }
         currentPrivate[user] = uid
         privateByID[uid] = user
     }
-    func uid(_ user:String) -> Int? {
-        privateUnions[user].flatMap { unionIDs[$0] } ?? owners[user]
-    }
+    func uid(_ user:String) -> Int? { currentPrivate[user] ?? owners[user] }
     func uid(_ key:Member) -> Int? { memberIDs[key] }
     func route(_ key:Member, base:Int, union:String?, user:String?) {
         let id = user.flatMap { uid($0) } ?? union.flatMap { unionIDs[$0] } ?? base

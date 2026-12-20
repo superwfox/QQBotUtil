@@ -245,6 +245,30 @@ import Network
         }
     }
 
+    private func resolveMention(_ data:JSON, group:String, content:String, payload:inout JSON) {
+        let mentions = data["mentions"] as? [JSON] ?? []
+        let prefix = content.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard prefix.hasPrefix("<@") || !mentions.isEmpty else { return }
+        var targets = Set<String>()
+        for item in mentions {
+            if item["bot"] as? Bool == true { continue }
+            guard let id = (item["member_openid"] ?? item["id"]) as? String else {
+                payload["unresolved_mention"] = true
+                return
+            }
+            if id != qq.botID { targets.insert(id) }
+        }
+        if targets.isEmpty && (!mentions.isEmpty || qq.botID.map({
+            prefix.hasPrefix("<@\($0)>") || prefix.hasPrefix("<@!\($0)>")
+        }) == true) && prefix.filter({ $0 == "@" }).count <= 1 { return }
+        guard targets.count == 1, let id = targets.first,
+              let member = try? Bindings.Member(group,id), let uid = bindings.ids.uid(member) else {
+            payload["unresolved_mention"] = true
+            return
+        }
+        payload["mentioned_user_id"] = uid
+    }
+
     func broadcast(_ kind:String,_ d:JSON) {
         let author = d["author"] as? JSON ?? [:]
         scheduleFallback(kind,d,author)
@@ -272,8 +296,9 @@ import Network
                     if !message.isEmpty { confirmGroupCode(code,key:key,message:message) }
                     else { challenge.invalidate(code) }
                 }
+                payload["user_id"] = bindings.publicID(bindings.ids.uid(key))
+                resolveMention(d,group:key.group,content:content,payload:&payload)
                 if let user = bindings.lookup(key) {
-                    payload["user_id"] = bindings.publicID(bindings.ids.uid(key))
                     payload["user_openid"] = user
                 } else if code == nil && !message.isEmpty {
                     remember(key,message:message)
