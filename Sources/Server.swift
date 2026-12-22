@@ -291,6 +291,53 @@ import Darwin
         }
     }
 
+    private static let memberTag = try! NSRegularExpression(pattern: #"<@!?([A-Za-z0-9_.=+/-]+)>"#)
+
+    private func nickname(_ person:JSON) -> String? {
+        for field in ["nickname", "username", "nick"] {
+            guard let raw = person[field] as? String else { continue }
+            let name = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        return nil
+    }
+
+    private func pluginGroupData(_ data:JSON, group:String, content:String) -> JSON {
+        guard content.contains("<@") else { return data }
+        var bots = Set<String>()
+        if let id = qq.botID { bots.insert(id) }
+        var aliases = [String:String]()
+        var names = [String:String]()
+        for item in data["mentions"] as? [JSON] ?? [] {
+            let ids = [item["member_openid"] as? String, item["id"] as? String].compactMap { $0 }
+            if item["is_you"] as? Bool == true || item["bot"] as? Bool == true ||
+                ids.contains(where: { $0 == qq.botID }) {
+                bots.formUnion(ids)
+            } else if let member = ids.first {
+                for id in ids { aliases[id] = member }
+                if let name = nickname(item) { names[member] = name }
+            }
+        }
+        let text = content as NSString
+        var output = ""
+        var cursor = 0
+        for match in Self.memberTag.matches(in:content,range:NSRange(location:0,length:text.length)) {
+            let id = text.substring(with:match.range(at:1))
+            let member = aliases[id] ?? id
+            guard !bots.contains(id), !bots.contains(member) else { continue }
+            let key = try? Bindings.Member(group,member)
+            let uid = key.flatMap { bindings.ids.uid($0) }
+            let label = uid.map(String.init) ?? names[member] ?? "null"
+            output += text.substring(with:NSRange(location:cursor,length:match.range.location-cursor))
+            output += "@" + label
+            cursor = NSMaxRange(match.range)
+        }
+        guard cursor > 0 else { return data }
+        var result = data
+        result["content"] = output + text.substring(from:cursor)
+        return result
+    }
+
     private func resolveMention(_ data:JSON, group:String, content:String, payload:inout JSON) {
         let mentions = data["mentions"] as? [JSON] ?? []
         let prefix = content.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -339,7 +386,8 @@ import Darwin
         let message = d["id"] as? String ?? ""
         let direct = kind == "C2C_MESSAGE_CREATE"
         let code = direct ? nil : IdentityChallenge.groupCode(content,isAt:kind == "GROUP_AT_MESSAGE_CREATE")
-        var payload:JSON = ["event":kind,"data":d,"user_id":NSNull()]
+        var payload:JSON = ["event":kind,"data":d,"user_id":NSNull(),
+                            "nickname":nickname(author) as Any? ?? NSNull()]
         do {
             if kind == "C2C_MESSAGE_CREATE" {
                 let user = try identifier(author["user_openid"] ?? author["id"])
@@ -360,6 +408,7 @@ import Darwin
                 }
                 payload["user_id"] = bindings.publicID(bindings.ids.uid(key))
                 resolveMention(d,group:key.group,content:content,payload:&payload)
+                payload["data"] = pluginGroupData(d,group:key.group,content:content)
                 if let user = bindings.lookup(key) {
                     payload["user_openid"] = user
                 } else if code == nil && !message.isEmpty {

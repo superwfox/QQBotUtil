@@ -189,18 +189,21 @@ QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data
 | --- | --- | --- |
 | `C2C_MESSAGE_CREATE` | 私聊 | `scene=private` 和顶层 `user_openid`，绑定后也可用 `user_id` |
 | `GROUP_MESSAGE_CREATE` | 群全量，普通消息也可到达 | `scene=group` 和 `data.group_openid` |
-| `GROUP_AT_MESSAGE_CREATE` | 群内 @ 机器人 | 包括从群全量消息识别的本机器人提及，保留原始 `data.content` |
+| `GROUP_AT_MESSAGE_CREATE` | 群内 @ 机器人 | 包括从群全量消息识别的本机器人提及，保留机器人的 @ 标记，已知群成员的 @ 转为本地 UID |
+
+**发送者昵称**　私聊、群全量、群 @ 事件均从 `data.author` 依次取 `nickname`、`username`、`nick` 中第一个去除首尾空白后非空的字符串。没有可用值时返回 `"nickname":null`。原始作者字段保留。顶层昵称只用于展示，可能重名或变化，不能用来识别账号或判断绑定。群成员首次发言就有数字 `user_id`，是否已关联私聊看群事件的 `user_openid`。正文中的 @ 昵称来自被提及成员，和发送者分开处理。
 
 以下三条事件按首次接收顺序排列。第一条没有群关联，第二条匹配到相同的 X 后完成关联，之后 U 的私聊也会返回 10001。第三条只识别到群内身份。
 
 ```jsonl
-{"event":"C2C_MESSAGE_CREATE","user_id":null,"user_openid":"U","data":{"id":"MSG1","author":{"user_openid":"U","union_openid":"X"},"content":"ping"}}
-{"event":"GROUP_MESSAGE_CREATE","user_id":10002,"user_openid":"U","data":{"id":"MSG2","group_openid":"G","author":{"member_openid":"M","union_openid":"X"},"content":"查服"}}
-{"event":"GROUP_AT_MESSAGE_CREATE","user_id":10003,"data":{"id":"MSG3","group_openid":"G","author":{"member_openid":"N"},"content":"ping"}}
+{"event":"C2C_MESSAGE_CREATE","nickname":"小林","user_id":null,"user_openid":"U","data":{"id":"MSG1","author":{"user_openid":"U","union_openid":"X","nickname":"小林"},"content":"ping"}}
+{"event":"GROUP_MESSAGE_CREATE","nickname":"小林","user_id":10002,"user_openid":"U","data":{"id":"MSG2","group_openid":"G","author":{"member_openid":"M","union_openid":"X","username":"小林"},"content":"查服"}}
+{"event":"GROUP_AT_MESSAGE_CREATE","nickname":"小明","user_id":10003,"data":{"id":"MSG3","group_openid":"G","author":{"member_openid":"N","nickname":"小明"},"content":"ping"}}
 ```
 
 | 字段 | 类型和用途 |
 | --- | --- |
+| `nickname` | 每条消息事件都包含此字段。发送者昵称为字符串，缺失时为 JSON `null`，与绑定状态无关 |
 | `user_id` | 群消息使用本机分配的整数，私聊未关联群成员时为 JSON null。与真实 QQ 号无关，可能因合并而变化 |
 | `user_openid` | 可选字符串。已知的私聊目标，群成员未关联时省略 |
 | `data.id` | QQ 消息 ID，按字符串原样保留，回复时传入 `msg_id` |
@@ -208,7 +211,7 @@ QQBotUtil 订阅 `1 << 25`，将以下三类事件的 QQ 载荷 `d` 放入 `data
 | `data.author.user_openid` | 私聊发送者。该键缺失时服务端尝试使用 `author.id` |
 | `data.author.member_openid` | 群内成员。该键缺失时尝试使用 `author.id`，与群标识组成一对 |
 | `data.author.union_openid` | 可选，跨身份自动匹配依据，缺失或空字符串不会触发自动合并 |
-| `data.content` / `data.attachments` | QQ 原始正文和附件，可能缺失或为空。接收图片时读取附件，不会自动转成 Base64 |
+| `data.content` / `data.attachments` | 群正文按下文转换成员 @，其余正文和附件沿用 QQ 原始值，可能缺失或为空。接收图片时读取附件，不会自动转成 Base64 |
 | `binding_error` | 身份解析、冲突或写入失败。可能缺少顶层身份字段，跳过依赖身份的操作并排查错误 |
 
 插件应容忍未知字段。服务端对带消息 ID 的事件做有限的内存去重，使用 `data.id`、`data.msg_seq` 和可读取的对象型 `data.message_scene.ext.msg_idx`。重启后该缓存清空。积分、购买或权限变更等操作需要插件自行持久化去重。
@@ -310,6 +313,15 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 
 **所有原始消息都广播**，包含私聊的“绑定”和群里的“绑定 六位码”。首次观察到群成员就分配数字 UID，普通群消息和群 @ 消息均携带它。未关联群成员的私聊返回 `"user_id":null`。遇到 `binding_error` 时跳过身份操作。插件不能把所有 null 当作一个用户，也不要用昵称推断身份。普通群功能仍可按原会话回复。已由相同 `union_openid` 自动关联的成员直接获得数字 ID。
 
+群全量和群 @ 事件广播给插件时，仅改写 `data.content` 中的成员标记。假设群 G 中 M 的 UID 为 10002，N 的 UID 为 10003，BOT 是机器人，Z 没有 UID 但昵称为小明，Y 没有 UID 和昵称：
+
+```text
+QQ 原文    <@BOT> 查询 <@M>、<@!N>、<@M>、<@Z> 和 <@!Y>
+插件正文   <@BOT> 查询 @10002、@10003、@10002、@小明 和 @null
+```
+
+按当前群查找已有映射，支持多人和重复提及。没有本地 UID 时，按顺序读取对应 `data.mentions` 条目的 `nickname`、`username`、`nick`，取首个非空名称显示为 `@昵称`，均缺失时显示 `@null`。昵称仅供显示，不能作为身份依据。机器人、普通文本和私聊保持原样。原始 `data.mentions`、发送者和顶层字段沿用原有规则。正文中的数字 @ 也可能由用户手动输入，代操作前仍需检查结构化提及信息和权限。
+
 群消息中，QQBotUtil 根据 data.mentions 解析本群已知成员。单个可识别目标通过顶层 mentioned_user_id 返回。目标不明确时标记 unresolved_mention，插件应拒绝代操作。机器人自身的 @ 不作为代操作目标。
 
 #### 插件什么时候提醒
@@ -317,7 +329,7 @@ reply 是要求 msg_id 的文本回复。text、image、markdown 也能直接加
 群内查询积分可直接使用数字 UID。只有业务需要私聊关联时（例如私聊积分明细），才检查 `user_openid` 并按需提醒。
 
 ```json
-{"event":"GROUP_MESSAGE_CREATE","user_id":10003,"data":{"id":"MSG50","group_openid":"G","author":{"member_openid":"N"},"content":"私聊积分明细"}}
+{"event":"GROUP_MESSAGE_CREATE","nickname":null,"user_id":10003,"data":{"id":"MSG50","group_openid":"G","author":{"member_openid":"N"},"content":"私聊积分明细"}}
 ```
 
 在第 2 节客户端的 `if (d?.content !== "ping" ...` 之前插入以下分支。
